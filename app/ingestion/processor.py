@@ -150,7 +150,11 @@ def ingest_pdf_document(
         )
         raise
 
-def get_or_parse_video(source: str, force_refresh: bool = False) -> Dict[str, Any]:
+def get_or_parse_video(
+    source: str,
+    force_refresh: bool = False,
+    user_gemini_key: Optional[str] = None,
+) -> Dict[str, Any]:
     """Step 2 Multimodal Video Ingestion backed by fast local SQLite cache."""
     settings = get_settings()
     video_id = extract_video_id(source)
@@ -179,7 +183,7 @@ def get_or_parse_video(source: str, force_refresh: bool = False) -> Dict[str, An
                     data["from_cache"] = True
                     return data
 
-    parsed = parse_video_source(source)
+    parsed = parse_video_source(source, user_gemini_key=user_gemini_key)
     parsed["from_cache"] = False
 
     windows = parsed.get("windows") or []

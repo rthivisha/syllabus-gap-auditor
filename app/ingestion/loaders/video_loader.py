@@ -99,19 +99,27 @@ def _fetch_youtube_captions_fast(
 
 
 def _extract_windows_via_gemini_youtube(
-    source_url: str, window_sec: int = 25
-) -> Optional[List[Dict[str, Any]]]:
+    source_url: str,
+    window_sec: int = 25,
+    user_gemini_key: Optional[str] = None,
+) -> tuple[Optional[List[Dict[str, Any]]], str]:
     """
     Tier 2 Fallback (Cloud-Safe, Zero Caption Requirement):
-    Passes the public YouTube URL directly to Gemini 2.5 Flash via file_uri,
-    extracts chronological [MM:SS] topic/explanation intervals, and maps them
-    directly into the 25-second windows schema used by BGE-base + Pinecone.
+    Passes the public YouTube URL directly to Gemini 2.5 Flash via Part.from_uri,
+    extracting both spoken lecture content and on-screen slide text in [MM:SS] intervals.
     """
+    from app.gateway.client import _USER_GEMINI_KEY, sanitize_error_message
+
     settings = get_settings()
-    api_key = os.getenv("GEMINI_API_KEY") or settings.GEMINI_API_KEY
+    api_key = (
+        user_gemini_key
+        or _USER_GEMINI_KEY.get()
+        or os.getenv("GEMINI_API_KEY")
+        or settings.GEMINI_API_KEY
+        or ""
+    ).strip()
     if not api_key:
-        print("[GEMINI VIDEO WARN] GEMINI_API_KEY not configured for YouTube fallback.")
-        return None
+        return None, "YouTube captions were blocked on cloud IP and GEMINI_API_KEY is not configured for video fallback."
 
     try:
         from google import genai
@@ -122,8 +130,8 @@ def _extract_windows_via_gemini_youtube(
 
         prompt = (
             "Extract a timestamped chronological outline of every topic, definition, "
-            "formula, example, and concept taught in this lecture in 25-second intervals "
-            "([MM:SS] topic and explanation).\n\n"
+            "formula, example, on-screen slide text, and concept taught in this lecture "
+            "in 25-second intervals ([MM:SS] topic and explanation).\n\n"
             "Formatting rules:\n"
             "- Output one line per interval starting strictly with [MM:SS] (or [HH:MM:SS] if over 1 hour).\n"
             "- Include specific technical terms, theorem names, equations, and explanations spoken or shown on slides.\n"
@@ -132,18 +140,17 @@ def _extract_windows_via_gemini_youtube(
 
         response = client.models.generate_content(
             model="gemini-2.5-flash",
-            contents=types.Content(
-                parts=[
-                    types.Part(
-                        file_data=types.FileData(file_uri=canonical_url)
-                    ),
-                    types.Part(text=prompt),
-                ]
-            ),
+            contents=[
+                types.Part.from_uri(
+                    file_uri=canonical_url,
+                    mime_type="video/mp4",
+                ),
+                prompt,
+            ],
         )
         raw_text = (response.text or "").strip()
         if not raw_text:
-            return None
+            return None, "Gemini video analyzer returned empty content for this URL."
 
         line_pattern = re.compile(r"^\[?(\d{1,2}:\d{2}(?::\d{2})?)\]?\s*[-–:]?\s*(.+)$")
         parsed_entries: List[Dict[str, Any]] = []
@@ -163,29 +170,32 @@ def _extract_windows_via_gemini_youtube(
                         "start_sec": start_sec,
                         "end_sec": start_sec + float(window_sec),
                         "timestamp": format_mmss(start_sec),
+                        "speech_text": body,
+                        "slide_ocr_text": "",
                         "combined_text": body,
-                        "transcript_text": body,
-                        "ocr_text": "",
+                        "avg_logprob": -0.10,
                     }
                 )
             elif parsed_entries:
-                # Append continuation text to previous timestamp window
                 extra = sanitize_transcript_text(clean_line).strip()
                 if extra:
                     parsed_entries[-1]["combined_text"] += f" {extra}"
-                    parsed_entries[-1]["transcript_text"] += f" {extra}"
+                    parsed_entries[-1]["speech_text"] += f" {extra}"
 
         if parsed_entries:
             print(f"[GEMINI VIDEO FALLBACK] Extracted {len(parsed_entries)} timestamped windows from YouTube URL.")
-            return parsed_entries
+            return parsed_entries, "OK"
+        return None, "Could not parse timestamped intervals from Gemini video output."
     except Exception as exc:
-        print(f"[GEMINI VIDEO ERROR] Gemini YouTube URL extraction failed: {exc}")
-
-    return None
+        err_msg = sanitize_error_message(f"Gemini YouTube URL extraction failed: {exc}")
+        print(f"[GEMINI VIDEO ERROR] {err_msg}")
+        return None, err_msg
 
 
 def parse_video_source(
-    source: str, browser_for_cookies: Optional[str] = None
+    source: str,
+    browser_for_cookies: Optional[str] = None,
+    user_gemini_key: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
     2-Tier Cloud-Safe Video Ingestion with Disk Cache:
@@ -260,9 +270,12 @@ def parse_video_source(
         )
         timings["window_merge_sec"] = round(time.perf_counter() - t_merge, 2)
     else:
-        windows = _extract_windows_via_gemini_youtube(
-            source, window_sec=settings.WINDOW_SECONDS
-        ) or []
+        windows, fallback_err = _extract_windows_via_gemini_youtube(
+            source,
+            window_sec=settings.WINDOW_SECONDS,
+            user_gemini_key=user_gemini_key,
+        )
+        windows = windows or []
         timings["transcription_sec"] = round(time.perf_counter() - t0, 2)
         timings["transcription_mode"] = "gemini_2.5_flash_youtube_uri"
 
@@ -273,8 +286,8 @@ def parse_video_source(
                 "duration_sec": duration,
                 "passed_guard": False,
                 "guard_reason": (
-                    "Could not extract lecture content from this YouTube URL. "
-                    "Ensure the video is public (not private or unlisted)."
+                    f"Could not extract lecture content from this YouTube URL ({fallback_err}). "
+                    "Ensure the video is public or paste the transcript directly."
                 ),
                 "windows": [],
                 "ocr_slides": [],

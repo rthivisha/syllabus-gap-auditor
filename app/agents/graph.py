@@ -27,7 +27,10 @@ def media_ingestion_node(state: AuditGraphState) -> Dict[str, Any]:
     if state.get("raw_transcript"):
         parsed = parse_raw_transcript_text(state["raw_transcript"])
     else:
-        parsed = get_or_parse_video(state.get("video_url", ""))
+        parsed = get_or_parse_video(
+            state.get("video_url", ""),
+            user_gemini_key=state.get("user_gemini_key"),
+        )
     timings = dict(parsed.get("step_timings") or {})
     if parsed.get("from_cache"):
         timings["total_ingestion_sec"] = round(time.perf_counter() - t0, 2)
