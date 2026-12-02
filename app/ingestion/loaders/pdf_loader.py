@@ -91,6 +91,37 @@ def _ocr_single_page_png(png_bytes: bytes) -> str:
         return ""
 
 
+def _build_toc_page_map(doc: fitz.Document) -> Dict[int, str]:
+    """Maps 1-based page numbers to the deepest active TOC heading from doc.get_toc()."""
+    toc = doc.get_toc() or []
+    if not toc:
+        return {}
+
+    # Sort entries by (page_num, level) so deeper subsections on the same page take precedence
+    entries: List[Tuple[int, int, str]] = []
+    for item in toc:
+        if len(item) >= 3:
+            lvl, title, pno = int(item[0]), str(item[1]).strip(), int(item[2])
+            if title and pno >= 1:
+                entries.append((pno, lvl, title))
+
+    if not entries:
+        return {}
+
+    entries.sort(key=lambda x: (x[0], x[1]))
+    page_map: Dict[int, str] = {}
+    active_title = entries[0][2]
+    idx = 0
+
+    for p in range(1, len(doc) + 1):
+        while idx < len(entries) and entries[idx][0] <= p:
+            active_title = entries[idx][2]
+            idx += 1
+        page_map[p] = active_title
+
+    return page_map
+
+
 def load_pdf_sections(pdf_path: Path, max_ocr_pages: int = 25) -> Dict[str, Any]:
     """
     3-Tier Deterministic PDF Extraction:
@@ -154,22 +185,8 @@ def load_pdf_sections(pdf_path: Path, max_ocr_pages: int = 25) -> Dict[str, Any]
             pix = page.get_pixmap(dpi=150, colorspace=fitz.csGRAY, alpha=False)
             ocr_candidates.append((rec, pix.tobytes("png")))
 
-    raw_toc: List[Any] = []
-    try:
-        raw_toc = doc.get_toc() or []
-    except Exception:
-        raw_toc = []
-
+    toc_page_map = _build_toc_page_map(doc)
     doc.close()
-
-    toc_map: Dict[int, str] = {}
-    if raw_toc:
-        for item in raw_toc:
-            if len(item) >= 3:
-                lvl, title, p_num = item[0], str(item[1]).strip(), int(item[2])
-                if lvl <= 2 and title and len(title) >= 3 and not _is_toc_or_front_matter(title):
-                    if p_num not in toc_map:
-                        toc_map[p_num] = title
 
     # Run selective OCR in parallel threads (releases GIL in Tesseract C++)
     if ocr_candidates:
@@ -199,23 +216,10 @@ def load_pdf_sections(pdf_path: Path, max_ocr_pages: int = 25) -> Dict[str, Any]
         if len(txt) < 60:
             continue
 
-        p_num = rec["page_number"]
-        if toc_map and p_num in toc_map:
-            candidate = toc_map[p_num]
-            if current_pages and candidate != current_title:
-                sections.append(
-                    {
-                        "section_title": current_title,
-                        "chapter": current_title,
-                        "start_page": current_pages[0]["page_number"],
-                        "end_page": current_pages[-1]["page_number"],
-                        "pages": current_pages,
-                        "text": "\n\n".join(p["text"] for p in current_pages),
-                    }
-                )
-                current_pages = []
-            current_title = candidate
-        elif not toc_map:
+        pno = rec["page_number"]
+        resolved_title = toc_page_map.get(pno)
+
+        if not resolved_title:
             first_lines = [
                 ln.strip()
                 for ln in txt.splitlines()[:5]
@@ -227,21 +231,24 @@ def load_pdf_sections(pdf_path: Path, max_ocr_pages: int = 25) -> Dict[str, Any]
                     and not candidate.endswith(".")
                     and "table of contents" not in candidate.lower()
                 ):
-                    if current_pages and candidate != current_title:
-                        sections.append(
-                            {
-                                "section_title": current_title,
-                                "chapter": current_title,
-                                "start_page": current_pages[0]["page_number"],
-                                "end_page": current_pages[-1]["page_number"],
-                                "pages": current_pages,
-                                "text": "\n\n".join(p["text"] for p in current_pages),
-                            }
-                        )
-                        current_pages = []
-                    current_title = candidate
+                    resolved_title = candidate
                     break
 
+        next_title = resolved_title or current_title
+        if current_pages and next_title != current_title:
+            sections.append(
+                {
+                    "section_title": current_title,
+                    "chapter": current_title,
+                    "start_page": current_pages[0]["page_number"],
+                    "end_page": current_pages[-1]["page_number"],
+                    "pages": current_pages,
+                    "text": "\n\n".join(p["text"] for p in current_pages),
+                }
+            )
+            current_pages = []
+
+        current_title = next_title
         current_pages.append(rec)
 
     if current_pages:

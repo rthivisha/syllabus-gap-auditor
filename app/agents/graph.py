@@ -198,6 +198,12 @@ def _route_after_media(state: AuditGraphState) -> str:
     return END if state.get("guard_blocked") else "syllabus_retriever"
 
 
+def _route_after_gap_auditor(state: AuditGraphState) -> str:
+    if state.get("route_taken") == "gap_audit_abstained":
+        return END
+    return "evaluator_critic"
+
+
 def _route_after_evaluator(state: AuditGraphState) -> str:
     settings = get_settings()
     if state.get("evaluator_verdict") == "PASS":
@@ -248,7 +254,7 @@ def build_audit_graph():
     )
     workflow.add_conditional_edges("media_ingestion", _route_after_media)
     workflow.add_edge("syllabus_retriever", "gap_auditor")
-    workflow.add_edge("gap_auditor", "evaluator_critic")
+    workflow.add_conditional_edges("gap_auditor", _route_after_gap_auditor)
     workflow.add_conditional_edges("evaluator_critic", _route_after_evaluator)
     workflow.add_edge("targeted_repair", "evaluator_critic")
     workflow.add_edge("finalizer", END)

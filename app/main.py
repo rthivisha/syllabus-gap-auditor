@@ -211,6 +211,12 @@ def _format_audit_markdown(state: Dict[str, Any]) -> str:
             f"⚠️ **Audit Blocked by Safety/Quality Guard:** {state.get('guard_reason')}"
         )
 
+    if state.get("route_taken") == "gap_audit_abstained" and state.get("chat_response"):
+        return str(state["chat_response"])
+
+    if state.get("audit_report") and state.get("chat_response"):
+        return str(state["chat_response"])
+
     doc_name = state.get("doc_name") or "Uploaded Document"
     raw_scoped = state.get("scoped_section_titles") or []
     scope_label = (
@@ -580,7 +586,7 @@ async def api_upload_document_stream(
 
             content_hash = hashlib.sha256(raw_bytes).hexdigest()[:10]
             stem = Path(filename).stem.lower().replace(" ", "-")
-            doc_id = f"{stem}-v3-{content_hash}"
+            doc_id = f"{stem}-v4-{content_hash}"
 
             from app.services.db.repository import get_document
             existing_doc = get_document(doc_id)
@@ -1178,7 +1184,7 @@ def _process_chat_turn(req: ChatTurnRequest) -> Dict[str, Any]:
             },
             req.session_id,
         )
-        if final_state.get("route_taken") in ("project_guide", "pdf_qa") or "__interrupt__" in final_state:
+        if final_state.get("route_taken") in ("project_guide", "pdf_qa", "gap_audit_abstained") or "__interrupt__" in final_state:
             reply_text = final_state.get("chat_response", "")
             if not reply_text:
                 raise RuntimeError("The chat graph returned an empty response.")

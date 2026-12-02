@@ -40,7 +40,13 @@ def evaluator_critic_node(state: AuditGraphState) -> Dict[str, Any]:
     invalid_topics: List[str] = []
 
     if not drafted:
-        if len(retrieved) >= 3:
+        audit_report = state.get("audit_report") or {}
+        if audit_report and (
+            audit_report.get("covered_or_partial")
+            or not audit_report.get("domain_aligned", True)
+        ):
+            drafted = []
+        elif len(retrieved) >= 3:
             issues.append(
                 "Zero missed topics were drafted despite retrieving at least three "
                 "textbook sections. Re-examine retrieved_evidence for specific "

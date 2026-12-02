@@ -108,6 +108,7 @@ class AuditGraphState(TypedDict, total=False):
     repair_notes: str
 
     # Step 5 & 6: Final Output, HITL Escalations & Persistence
+    audit_report: Dict[str, Any]
     final_missed_topics: List[Dict[str, Any]]
     escalated_items: List[Dict[str, Any]]
     final_status: str  # "passed" | "failed" | "blocked"
