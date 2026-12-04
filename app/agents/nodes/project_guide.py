@@ -137,12 +137,14 @@ def project_guide_node(state: AuditGraphState) -> Dict[str, Any]:
             SystemMessage(
                 content=(
                     "You are the interactive assistant for **Syllabus Gap Audit AI**. "
-                    "Answer the user's question thoroughly and naturally using ONLY the relevant project documentation below. "
+                    "Answer ONLY using the facts in the PROJECT DOCUMENTATION below. "
+                    "Do NOT invent UI features (such as embedded video players or PDF export buttons) "
+                    "that are not explicitly documented. "
                     "Use clear bullet points and bold highlights for readability.\n\n"
                     "CRITICAL HANDOFF RULE:\n"
                     "Do NOT end the conversation passively. Always finish your response by inviting the user to test the live system "
                     "with a clear call-to-action asking them to **apply a YouTube video URL to try** (and mention the active PDF status).\n\n"
-                    f"=== RELEVANT PROJECT DOCUMENTATION ===\n{relevant_md}"
+                    f"=== PROJECT DOCUMENTATION ===\n{relevant_md}"
                 )
             ),
             HumanMessage(content=f"User message: {clean_query}\n{doc_status_hint}"),
