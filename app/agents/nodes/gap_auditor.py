@@ -112,11 +112,27 @@ def _retrieve_pdf_evidence_for_segment(
 
     pinecone_filter: Dict[str, Any] = {"doc_id": {"$eq": doc_id}}
     if scoped_sections:
+        IGNORE_SCOPES = {
+            "yes",
+            "yess",
+            "yeah",
+            "yep",
+            "ok",
+            "okay",
+            "entire",
+            "full",
+            "all",
+            "entire book",
+            "entire document",
+        }
         clean_secs = [
             (s.get("section_title", "") if isinstance(s, dict) else str(s)).strip()
             for s in scoped_sections
         ]
-        clean_secs = [s for s in clean_secs if s]
+        clean_secs = [
+            s for s in clean_secs
+            if s and s.lower() not in IGNORE_SCOPES
+        ]
         if clean_secs:
             pinecone_filter["section_title"] = {"$in": clean_secs}
 
@@ -278,7 +294,7 @@ def gap_auditor_node(state: AuditGraphState) -> Dict[str, Any]:
 
     for seg in segments:
         evidence = _retrieve_pdf_evidence_for_segment(index, doc_id, seg, scoped_sections)
-        if not evidence or evidence["score"] < 0.42:
+        if not evidence or evidence["score"] < 0.32:
             external_entries.append(
                 {
                     "timestamp": seg.timestamp,
@@ -332,13 +348,13 @@ def gap_auditor_node(state: AuditGraphState) -> Dict[str, Any]:
             lines.append(
                 f"{i}. **`[{item['timestamp']}]` {item['topic_title']}** → `Page {item['pdf_page']}` *({item['pdf_section']})* · `sim={item['similarity']:.2f}`\n"
                 f"   - **Fact-Check & Alignment:** {item['grounded_alignment']}\n"
-                f"   - **Deep-Dive Details in PDF (Skipped by Video):** {item['pdf_deep_dive_details']}\n"
+                f"   - **Supporting Details & Mechanisms from Reference PDF:** {item['pdf_deep_dive_details']}\n"
                 f"   - **Reference Quote:** *\"{item['pdf_quote']}\"*"
             )
         lines.append("")
 
     if external_entries:
-        lines.append("#### 💡 Video-Only / External Topics (Not Covered in Reference PDF)")
+        lines.append("#### 💡 Additional Lecture Topics (Not in Reference PDF)")
         for item in external_entries:
             lines.append(
                 f"- **`[{item['timestamp']}]` {item['topic_title']}**: {item['video_claim_summary']}"
