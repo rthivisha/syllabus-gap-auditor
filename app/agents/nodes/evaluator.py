@@ -42,7 +42,10 @@ def evaluator_critic_node(state: AuditGraphState) -> Dict[str, Any]:
     if not drafted:
         audit_report = state.get("audit_report") or {}
         if audit_report and (
-            audit_report.get("covered_or_partial")
+            audit_report.get("mode") == "forward_rag_companion"
+            or audit_report.get("verified_topics")
+            or audit_report.get("external_topics")
+            or audit_report.get("covered_or_partial")
             or not audit_report.get("domain_aligned", True)
         ):
             drafted = []
