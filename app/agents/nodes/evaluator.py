@@ -15,7 +15,34 @@ def load_skills_rubric() -> str:
 def evaluator_critic_node(state: AuditGraphState) -> Dict[str, Any]:
     """Pass grounded drafts immediately; otherwise request one targeted repair."""
     session_id = state.get("session_id", "")
-    set_job_stage(session_id, "4/4 Verifying missed topics against retrieved PDF chunks...")
+    step_timings = dict(state.get("step_timings") or {})
+    step_timings["evaluator_sec"] = 0.0
+
+    audit_report = state.get("audit_report") or {}
+    if audit_report.get("mode") == "forward_rag_companion":
+        verified_cnt = len(audit_report.get("verified_topics") or [])
+        external_cnt = len(audit_report.get("external_topics") or [])
+        set_job_stage(
+            session_id,
+            f"4/4 Verified {verified_cnt} PDF-grounded topics ({external_cnt} external).",
+        )
+        return {
+            "draft_missed_topics": [],
+            "drafted_gaps": [],
+            "missed_topics": [],
+            "evaluator_passed": True,
+            "evaluator_verdict": "PASS",
+            "evaluator_confidence": 1.0,
+            "evaluation_notes": (
+                f"Forward-RAG verification complete: {verified_cnt} topics grounded in PDF, "
+                f"{external_cnt} external video topics separated."
+            ),
+            "flagged_topics": [],
+            "evaluator_mode": "forward_rag_fast_pass",
+            "step_timings": step_timings,
+        }
+
+    set_job_stage(session_id, "4/4 Verifying citations against retrieved PDF chunks...")
 
     evidence = normalize_citation_records(
         state.get("retrieved_evidence")
@@ -40,26 +67,12 @@ def evaluator_critic_node(state: AuditGraphState) -> Dict[str, Any]:
     invalid_topics: List[str] = []
 
     if not drafted:
-        audit_report = state.get("audit_report") or {}
-        if audit_report and (
-            audit_report.get("mode") == "forward_rag_companion"
-            or audit_report.get("verified_topics")
-            or audit_report.get("external_topics")
-            or audit_report.get("covered_or_partial")
-            or not audit_report.get("domain_aligned", True)
-        ):
-            drafted = []
-        elif len(retrieved) >= 3:
+        if len(retrieved) >= 3:
             issues.append(
-                "Zero missed topics were drafted despite retrieving at least three "
-                "textbook sections. Re-examine retrieved_evidence for specific "
-                "mechanisms omitted from the video."
+                "Zero topics were drafted despite retrieving at least three textbook sections."
             )
         else:
-            issues.append(
-                "No missed topics were drafted. Re-examine retrieved_evidence and "
-                "add only concepts that the video skipped or did not explain."
-            )
+            issues.append("No topics were drafted from retrieved_evidence.")
 
     for item in drafted:
         if match_citation(item, evidence) is None:
@@ -67,15 +80,11 @@ def evaluator_critic_node(state: AuditGraphState) -> Dict[str, Any]:
             invalid_topics.append(topic_title)
             issues.append(
                 f"Topic '{topic_title}' must cite an exact retrieved chunk_id, "
-                "section_title, and page_number; supplied citation was "
-                f"({item.get('chunk_id')!r}, {item.get('section_title')!r}, "
-                f"{item.get('page_number')!r})."
+                "section_title, and page_number."
             )
 
-    step_timings = dict(state.get("step_timings") or {})
-    step_timings["evaluator_sec"] = 0.0
     if not issues:
-        set_job_stage(session_id, "4/4 Verified missed-topic citations.")
+        set_job_stage(session_id, "4/4 Verified citations.")
         return {
             "draft_missed_topics": drafted,
             "drafted_gaps": drafted,
@@ -83,23 +92,13 @@ def evaluator_critic_node(state: AuditGraphState) -> Dict[str, Any]:
             "evaluator_passed": True,
             "evaluator_verdict": "PASS",
             "evaluator_confidence": 1.0,
-            "evaluation_notes": (
-                f"All {len(drafted)} missed topics exactly match retrieved evidence."
-            ),
+            "evaluation_notes": f"All {len(drafted)} items match retrieved evidence.",
             "flagged_topics": [],
             "evaluator_mode": "grounding_fast_pass",
             "step_timings": step_timings,
         }
 
     flagged_topics = list(dict.fromkeys(invalid_topics))
-    if not flagged_topics:
-        flagged_topics = list(
-            dict.fromkeys(
-                str(record.get("section_title") or "")
-                for record in retrieved
-                if record.get("section_title")
-            )
-        )[:5]
     return {
         "draft_missed_topics": drafted,
         "drafted_gaps": drafted,

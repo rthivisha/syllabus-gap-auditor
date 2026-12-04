@@ -1,15 +1,16 @@
 import time
 from typing import Any, Dict, List
+
 from langgraph.checkpoint.memory import MemorySaver
 from langgraph.graph import END, START, StateGraph
-from langgraph.types import Command, interrupt
+from langgraph.types import interrupt
+
 from app.agents.nodes.evaluator import evaluator_critic_node
-from app.agents.nodes.gap_auditor import gap_auditor_worker_node
+from app.agents.nodes.gap_auditor import gap_auditor_node
 from app.agents.nodes.intent_router import classify_semantic_intent
 from app.agents.nodes.pdf_qa import pdf_qa_node
 from app.agents.nodes.project_guide import project_guide_node
 from app.agents.nodes.repair import targeted_repair_node
-from app.agents.nodes.syllabus_retriever import retrieve_syllabus_evidence_node
 from app.agents.state import AuditGraphState
 from app.config import get_settings
 from app.ingestion.loaders.video_loader import parse_raw_transcript_text
@@ -86,19 +87,72 @@ def await_user_input_node(state: AuditGraphState) -> Dict[str, Any]:
 
 def finalize_and_escalate_node(state: AuditGraphState) -> Dict[str, Any]:
     """
-    Step 5 & 6 Finalizer:
-      - Separates high-confidence missed topics from unresolved max-retry borderline items (0.42 - 0.55).
-      - Routes borderline items to PostgreSQL `approvals` (status='needs_human_review').
-      - Persists complete `audit_runs` & `audit_logs` records in Neon PostgreSQL.
+    Finalizes Forward-RAG Lecture Companion & Legacy Audit outputs:
+    - Preserves `chat_response` and `audit_report` for Forward-RAG runs.
+    - Persists `audit_runs` & `audit_logs` records in Neon PostgreSQL.
     """
     settings = get_settings()
+    audit_report = state.get("audit_report") or {}
+    is_forward_rag = audit_report.get("mode") == "forward_rag_companion"
+
+    if is_forward_rag:
+        verified_topics = audit_report.get("verified_topics") or []
+        external_topics = audit_report.get("external_topics") or []
+        prioritized_sources = (state.get("cited_chunks") or [])[:6]
+        final_verdict = "passed"
+
+        run_id = save_audit_run(
+            {
+                "session_id": state["session_id"],
+                "user_id": state.get("user_id", "default_user"),
+                "doc_id": state["doc_id"],
+                "video_id": state.get("video_id", ""),
+                "video_url": state.get("video_url", ""),
+                "video_title": state.get("video_title", ""),
+                "target_scope": state.get("target_scope", "Entire Document"),
+                "evaluator_status": final_verdict,
+                "retry_count": state.get("attempt", 0),
+                "latency_ms": state.get("latency_ms", 0),
+                "missed_topics_json": verified_topics,
+                "cited_chunks_json": prioritized_sources,
+                "evaluation_notes": state.get("evaluation_notes", "Forward-RAG verified."),
+                "repair_notes": "",
+            }
+        )
+
+        log_audit_event(
+            action="forward_rag_companion_completed",
+            run_id=run_id,
+            user_id=state.get("user_id", "default_user"),
+            detail={
+                "status": final_verdict,
+                "verified_topics": len(verified_topics),
+                "external_topics": len(external_topics),
+            },
+        )
+
+        return {
+            "run_id": run_id,
+            "chat_response": state.get("chat_response", ""),
+            "audit_report": audit_report,
+            "final_missed_topics": verified_topics,
+            "escalated_items": [],
+            "final_status": final_verdict,
+            "route_taken": "audit_pipeline",
+            "awaiting_video": False,
+            "retrieved_sections": state.get("retrieved_sections", []),
+            "retrieved_evidence": prioritized_sources,
+            "cited_chunks": prioritized_sources,
+        }
+
+    # Legacy missed-topics fallback path
     draft = (
         state.get("drafted_gaps")
         or state.get("draft_missed_topics")
         or state.get("missed_topics")
         or []
     )
-    verdict = state.get("evaluator_verdict", "FAIL")
+    verdict = state.get("evaluator_verdict", "PASS")
     attempt = state.get("attempt", 0)
     flagged_set = {
         (t.get("topic_title", "") if isinstance(t, dict) else str(t)).lower()
@@ -112,8 +166,11 @@ def finalize_and_escalate_node(state: AuditGraphState) -> Dict[str, Any]:
 
     for item in draft:
         conf = float(item.get("confidence", 0.8))
+        title_low = (
+            item.get("topic_title", "") if isinstance(item, dict) else str(item)
+        ).lower()
         is_borderline = verdict == "FAIL" and (
-            item["topic_title"].lower() in flagged_set
+            title_low in flagged_set
             or (settings.AMBIGUITY_LOW <= conf <= settings.AMBIGUITY_HIGH)
         )
         if is_borderline:
@@ -121,18 +178,8 @@ def finalize_and_escalate_node(state: AuditGraphState) -> Dict[str, Any]:
         else:
             confirmed_missed.append(item)
 
-    missed_gaps = state.get("drafted_gaps") or state.get("missed_topics") or confirmed_missed or []
     all_chunks = state.get("retrieved_evidence") or state.get("cited_chunks") or []
-
-    if missed_gaps and all_chunks:
-        gap_pages = [int(g["page_number"]) for g in missed_gaps if g.get("page_number") is not None]
-        page_order = {pg: idx for idx, pg in enumerate(dict.fromkeys(gap_pages))}
-        matched = [c for c in all_chunks if int(c.get("page_number") or 0) in page_order]
-        matched.sort(key=lambda c: page_order[int(c.get("page_number") or 0)])
-        remaining = [c for c in all_chunks if c not in matched]
-        prioritized_sources = (matched + remaining)[:6]
-    else:
-        prioritized_sources = all_chunks[:6]
+    prioritized_sources = all_chunks[:6]
 
     run_id = save_audit_run(
         {
@@ -140,7 +187,7 @@ def finalize_and_escalate_node(state: AuditGraphState) -> Dict[str, Any]:
             "user_id": state.get("user_id", "default_user"),
             "doc_id": state["doc_id"],
             "video_id": state.get("video_id", ""),
-            "video_url": state["video_url"],
+            "video_url": state.get("video_url", ""),
             "video_title": state.get("video_title", ""),
             "target_scope": state.get("target_scope", "Entire Document"),
             "evaluator_status": final_verdict,
@@ -159,7 +206,7 @@ def finalize_and_escalate_node(state: AuditGraphState) -> Dict[str, Any]:
                 "run_id": run_id,
                 "doc_id": state["doc_id"],
                 "topic_title": esc["topic_title"],
-                "book_snippet": esc["summary"],
+                "book_snippet": esc.get("summary", ""),
                 "page_number": int(esc.get("page_number", 1)),
                 "matched_timestamp": esc.get("closest_video_timestamp", ""),
                 "video_snippet": esc.get("closest_video_snippet", ""),
@@ -195,7 +242,7 @@ def finalize_and_escalate_node(state: AuditGraphState) -> Dict[str, Any]:
 
 
 def _route_after_media(state: AuditGraphState) -> str:
-    return END if state.get("guard_blocked") else "syllabus_retriever"
+    return END if state.get("guard_blocked") else "gap_auditor"
 
 
 def _route_after_gap_auditor(state: AuditGraphState) -> str:
@@ -220,8 +267,7 @@ def build_audit_graph():
     workflow.add_node("pdf_qa", pdf_qa_node)
     workflow.add_node("await_user_input", await_user_input_node)
     workflow.add_node("media_ingestion", media_ingestion_node)
-    workflow.add_node("syllabus_retriever", retrieve_syllabus_evidence_node)
-    workflow.add_node("gap_auditor", gap_auditor_worker_node)
+    workflow.add_node("gap_auditor", gap_auditor_node)
     workflow.add_node("evaluator_critic", evaluator_critic_node)
     workflow.add_node("targeted_repair", targeted_repair_node)
     workflow.add_node("finalizer", finalize_and_escalate_node)
@@ -253,7 +299,6 @@ def build_audit_graph():
         },
     )
     workflow.add_conditional_edges("media_ingestion", _route_after_media)
-    workflow.add_edge("syllabus_retriever", "gap_auditor")
     workflow.add_conditional_edges("gap_auditor", _route_after_gap_auditor)
     workflow.add_conditional_edges("evaluator_critic", _route_after_evaluator)
     workflow.add_edge("targeted_repair", "evaluator_critic")
