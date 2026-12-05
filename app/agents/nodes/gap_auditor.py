@@ -11,6 +11,7 @@ from app.gateway.client import get_fast_groq_llm
 from app.services.job_tracker import set_job_stage
 from app.services.retrieval.embedding import embed_texts
 from app.services.vector.pinecone_store import get_pinecone_index
+from app.services.vector.reranker import rerank_chunks
 
 
 class VideoTopicSegment(BaseModel):
@@ -67,7 +68,7 @@ def _extract_video_topics(
         '{"segments": [{"timestamp": "MM:SS", "topic_title": "...", "video_claim_summary": "..."}]}\n\n'
         "Rules:\n"
         "- Merge adjacent 25-second windows that discuss the same concept into one coherent topic.\n"
-        "- Preserve exact technical terms, tool names, and architectural concepts mentioned by the speaker.\n"
+        "- Preserve exact technical terms, tool names, OS/framework entities, and related technical synonyms mentioned by the speaker.\n"
         "- Output raw JSON only, no markdown commentary.\n\n"
         "=== VIDEO TRANSCRIPT ===\n" + "\n".join(timeline_lines)
     )
@@ -106,62 +107,50 @@ def _retrieve_pdf_evidence_for_segment(
     scoped_sections: Optional[List[str]] = None,
     doc_name: str = "",
 ) -> Optional[Dict[str, Any]]:
-    """Stage B: Forward asymmetric RAG query from a video topic against the indexed PDF."""
-    query_text = f"{segment.topic_title}: {segment.video_claim_summary}"
+    """Stage B: Forward asymmetric RAG (top_k=10 dense) + FlashRank cross-encoder reranking."""
+    query_text = f"{segment.topic_title} | {segment.video_claim_summary}"
     raw_vec = embed_texts([query_text], is_query=True)[0]
     q_vec = raw_vec.tolist() if hasattr(raw_vec, "tolist") else list(raw_vec)
 
-    pinecone_filter: Dict[str, Any] = {"doc_id": {"$eq": doc_id}}
+    IGNORE_SCOPES = {
+        "yes", "yess", "yeah", "yep", "ok", "okay",
+        "entire", "full", "all", "entire book", "entire document",
+    }
+    clean_secs: List[str] = []
     if scoped_sections:
-        IGNORE_SCOPES = {
-            "yes",
-            "yess",
-            "yeah",
-            "yep",
-            "ok",
-            "okay",
-            "entire",
-            "full",
-            "all",
-            "entire book",
-            "entire document",
-        }
-        clean_secs = [
-            (s.get("section_title", "") if isinstance(s, dict) else str(s)).strip()
-            for s in scoped_sections
-        ]
-        clean_secs = [
-            s for s in clean_secs
-            if s and s.lower() not in IGNORE_SCOPES
-        ]
-        if clean_secs:
-            pinecone_filter["section_title"] = {"$in": clean_secs}
+        for s in scoped_sections:
+            val = (s.get("section_title", "") if isinstance(s, dict) else str(s)).strip()
+            if val and val.lower() not in IGNORE_SCOPES:
+                clean_secs.append(val)
+
+    pinecone_filter: Dict[str, Any] = {"doc_id": {"$eq": doc_id}}
+    if clean_secs:
+        pinecone_filter["section_title"] = {"$in": clean_secs}
 
     res = index.query(
         vector=q_vec,
         filter=pinecone_filter,
-        top_k=3,
+        top_k=10,
         include_metadata=True,
         include_values=False,
     )
     matches = res.get("matches", []) if isinstance(res, dict) else getattr(res, "matches", [])
+
     if not matches and "section_title" in pinecone_filter:
-        # Fallback to full-document search if scoped section yielded no hits
         res = index.query(
             vector=q_vec,
             filter={"doc_id": {"$eq": doc_id}},
-            top_k=3,
+            top_k=10,
             include_metadata=True,
             include_values=False,
         )
         matches = res.get("matches", []) if isinstance(res, dict) else getattr(res, "matches", [])
 
     if not matches and doc_name:
-        # Filename fallback in case the PDF was re-indexed under a newer doc_id version
         res = index.query(
             vector=q_vec,
             filter={"filename": {"$eq": doc_name}},
-            top_k=4,
+            top_k=10,
             include_metadata=True,
             include_values=False,
         )
@@ -170,26 +159,63 @@ def _retrieve_pdf_evidence_for_segment(
     if not matches:
         return None
 
-    top = matches[0]
-    top_id = str(top.get("id", "") if isinstance(top, dict) else getattr(top, "id", "") or "")
-    score = float(top.get("score", 0.0) if isinstance(top, dict) else getattr(top, "score", 0.0))
-    meta = (top.get("metadata") if isinstance(top, dict) else getattr(top, "metadata", {})) or {}
+    # Normalize candidates for FlashRank cross-encoder reranking
+    candidates: List[Dict[str, Any]] = []
+    for m in matches:
+        chunk_id = str(m.get("id", "") if isinstance(m, dict) else getattr(m, "id", "") or "")
+        dense_score = float(m.get("score", 0.0) if isinstance(m, dict) else getattr(m, "score", 0.0))
+        meta = (m.get("metadata") if isinstance(m, dict) else getattr(m, "metadata", {})) or {}
+        candidates.append(
+            {
+                "chunk_id": chunk_id,
+                "dense_score": dense_score,
+                "page_number": int(meta.get("page_number", 1) or 1),
+                "section_title": str(meta.get("section_title") or "Reference Section").strip(),
+                "text": str(meta.get("parent_text") or meta.get("text") or "").strip(),
+                "quote": str(meta.get("text") or meta.get("parent_text") or "").strip()[:240],
+            }
+        )
 
-    # Combine top-2 chunks if they are from adjacent pages for richer context
+    # Keep dense_score gate (0.35) to reject off-topic video segments before reranking
+    best_dense = max((c["dense_score"] for c in candidates), default=0.0)
+    if best_dense < 0.35:
+        return {
+            "chunk_id": candidates[0]["chunk_id"],
+            "score": round(best_dense, 4),
+            "page_number": candidates[0]["page_number"],
+            "section_title": candidates[0]["section_title"],
+            "text": candidates[0]["text"][:1200],
+            "quote": candidates[0]["quote"],
+        }
+
+    try:
+        reranked = rerank_chunks(query_text, candidates, top_k=3) or candidates[:3]
+    except Exception:
+        reranked = candidates[:3]
+
+    top = reranked[0]
     combined_excerpts: List[str] = []
-    for m in matches[:2]:
-        m_meta = (m.get("metadata") if isinstance(m, dict) else getattr(m, "metadata", {})) or {}
-        excerpt = str(m_meta.get("parent_text") or m_meta.get("text") or "").strip()
-        if excerpt:
-            combined_excerpts.append(excerpt[:1100])
+    total_chars = 0
+    for c in reranked[:3]:
+        txt = c.get("text", "")
+        if not txt:
+            continue
+        block = f"[Page {c['page_number']} | {c['section_title']}]\n{txt[:900]}"
+        if combined_excerpts and total_chars + len(block) > 1800:
+            remaining = 1800 - total_chars
+            if remaining > 120:
+                combined_excerpts.append(block[:remaining])
+            break
+        combined_excerpts.append(block)
+        total_chars += len(block)
 
     return {
-        "chunk_id": top_id,
-        "score": round(score, 4),
-        "page_number": int(meta.get("page_number", 1) or 1),
-        "section_title": str(meta.get("section_title") or "Reference Section").strip(),
+        "chunk_id": top["chunk_id"],
+        "score": round(best_dense, 4),
+        "page_number": top["page_number"],
+        "section_title": top["section_title"],
         "text": "\n---\n".join(combined_excerpts),
-        "quote": str(meta.get("text") or meta.get("parent_text") or "").strip()[:240],
+        "quote": top["quote"],
     }
 
 
@@ -311,7 +337,7 @@ def gap_auditor_node(state: AuditGraphState) -> Dict[str, Any]:
         )
         if evidence is not None:
             any_pinecone_hits = True
-        if not evidence or evidence["score"] < 0.20:
+        if not evidence or evidence["score"] < 0.35:
             external_entries.append(
                 {
                     "timestamp": seg.timestamp,

@@ -1,12 +1,50 @@
 [
   {
-    "case_id": "eval_01_measurements_partial",
-    "doc_id": "REPLACE_WITH_YOUR_INDEXED_DOC_ID",
-    "video_url": "https://www.youtube.com/watch?v=YOUR_TEST_VIDEO_ID",
-    "target_scope": "Chapter 1",
-    "expected_missed_topics": [
-      "Parallax Error",
-      "Beam Balance vs Electronic Balance"
-    ]
+    "id": "he_intro_01",
+    "doc_id": "harness-engineering-v4-e81b5a4855",
+    "filename": "harness engineering.pdf",
+    "timestamp": "00:00",
+    "topic_title": "Introduction to Harness Engineering",
+    "video_claim_summary": "A harness is the runtime wrapper around an LLM that supplies context, state, tools, and safety controls.",
+    "expected_verified": true,
+    "relevant_pages": [1, 2, 3],
+    "graded_relevance": {"1": 2, "2": 2, "3": 1},
+    "ground_truth_answer": "An agent is a model plus a harness—the runtime coupling an LLM to the world through an agent loop, tools, context management, safety controls, orchestration, and extension surfaces (Pages 1–3)."
+  },
+  {
+    "id": "he_subsystems_02",
+    "doc_id": "harness-engineering-v4-e81b5a4855",
+    "filename": "harness engineering.pdf",
+    "timestamp": "10:29",
+    "topic_title": "Five Core Components of a Production-Grade Harness",
+    "video_claim_summary": "Production harnesses organize around instruction files, tool execution, verification loops, permission boundaries, and session logging.",
+    "expected_verified": true,
+    "relevant_pages": [4, 5, 27, 35],
+    "graded_relevance": {"4": 2, "5": 2, "27": 1, "35": 1},
+    "ground_truth_answer": "Every coding-agent harness implements seven canonical subsystems around an agent loop: LLM integration, tools and actions, memory and context, safety and permissions, orchestration, and extensibility (Pages 4–5)."
+  },
+  {
+    "id": "he_sandbox_03",
+    "doc_id": "harness-engineering-v4-e81b5a4855",
+    "filename": "harness engineering.pdf",
+    "timestamp": "06:26",
+    "topic_title": "Sandboxed Execution and Permission Boundaries in Codex",
+    "video_claim_summary": "Codex isolates tool execution in OS-level sandboxes with approval checkpoints and diff review.",
+    "expected_verified": true,
+    "relevant_pages": [30, 31, 36],
+    "graded_relevance": {"30": 2, "36": 2, "31": 1},
+    "ground_truth_answer": "Codex enforces a four-layer permission stack combining Starlark execution policies, lifecycle hooks, the Guardian LLM approval reviewer, and native OS sandboxing via Bubblewrap on Linux, Seatbelt on macOS, and restricted tokens on Windows (Pages 30, 36)."
+  },
+  {
+    "id": "he_negative_promo_04",
+    "doc_id": "harness-engineering-v4-e81b5a4855",
+    "filename": "harness engineering.pdf",
+    "timestamp": "16:19",
+    "topic_title": "Hands-On Masterclass and Educational Partnerships",
+    "video_claim_summary": "An upcoming free masterclass will walk participants through building a harness loop with community handouts.",
+    "expected_verified": false,
+    "relevant_pages": [],
+    "graded_relevance": {},
+    "ground_truth_answer": ""
   }
 ]
