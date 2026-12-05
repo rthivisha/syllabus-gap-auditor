@@ -104,6 +104,7 @@ def _retrieve_pdf_evidence_for_segment(
     doc_id: str,
     segment: VideoTopicSegment,
     scoped_sections: Optional[List[str]] = None,
+    doc_name: str = "",
 ) -> Optional[Dict[str, Any]]:
     """Stage B: Forward asymmetric RAG query from a video topic against the indexed PDF."""
     query_text = f"{segment.topic_title}: {segment.video_claim_summary}"
@@ -150,6 +151,17 @@ def _retrieve_pdf_evidence_for_segment(
             vector=q_vec,
             filter={"doc_id": {"$eq": doc_id}},
             top_k=3,
+            include_metadata=True,
+            include_values=False,
+        )
+        matches = res.get("matches", []) if isinstance(res, dict) else getattr(res, "matches", [])
+
+    if not matches and doc_name:
+        # Filename fallback in case the PDF was re-indexed under a newer doc_id version
+        res = index.query(
+            vector=q_vec,
+            filter={"filename": {"$eq": doc_name}},
+            top_k=4,
             include_metadata=True,
             include_values=False,
         )
@@ -291,10 +303,15 @@ def gap_auditor_node(state: AuditGraphState) -> Dict[str, Any]:
     verified_entries: List[Dict[str, Any]] = []
     external_entries: List[Dict[str, Any]] = []
     cited_chunks: List[Dict[str, Any]] = []
+    any_pinecone_hits = False
 
     for seg in segments:
-        evidence = _retrieve_pdf_evidence_for_segment(index, doc_id, seg, scoped_sections)
-        if not evidence or evidence["score"] < 0.32:
+        evidence = _retrieve_pdf_evidence_for_segment(
+            index, doc_id, seg, scoped_sections, doc_name=doc_name
+        )
+        if evidence is not None:
+            any_pinecone_hits = True
+        if not evidence or evidence["score"] < 0.20:
             external_entries.append(
                 {
                     "timestamp": seg.timestamp,
@@ -333,6 +350,34 @@ def gap_auditor_node(state: AuditGraphState) -> Dict[str, Any]:
             )
         else:
             external_entries.append(entry)
+
+    if not any_pinecone_hits:
+        step_timings["gap_auditor_sec"] = round(time.perf_counter() - t0, 2)
+        return {
+            "chat_response": (
+                f"⚠️ **No Indexed Vectors Found in Pinecone for `{doc_name}` (`{doc_id}`)**\n\n"
+                "Pinecone returned **0 matches** for both `doc_id` and `filename`, which means this document's chunks "
+                "have not finished indexing or were cleared from the vector index.\n\n"
+                f"**Next Step:** Re-upload **`{doc_name}`** in Step 1 (or click **Clear All Knowledge** and upload it again) "
+                "so its vectors are indexed before running the lecture audit."
+            ),
+            "audit_report": {
+                "mode": "forward_rag_companion",
+                "grounding_pct": 0,
+                "verified_topics": [],
+                "external_topics": [],
+            },
+            "flagged_topics": [],
+            "draft_missed_topics": [],
+            "drafted_gaps": [],
+            "missed_topics": [],
+            "draft_covered_topics": [],
+            "retrieved_evidence": [],
+            "cited_chunks": [],
+            "attempt": state.get("attempt", 0),
+            "route_taken": "gap_audit",
+            "step_timings": step_timings,
+        }
 
     total_topics = len(segments)
     grounding_pct = int(round((len(verified_entries) / max(total_topics, 1)) * 100))
