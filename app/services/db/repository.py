@@ -2,7 +2,7 @@ import logging
 import uuid
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
-from sqlalchemy import desc, func, select
+from sqlalchemy import delete, desc, func, select
 from app.services.db.database import get_db_session
 from app.services.db.models import (
     ApprovalItem,
@@ -114,6 +114,13 @@ def delete_document(doc_id: str) -> bool:
         with get_db_session() as db:
             r = db.get(DocumentRecord, doc_id)
             if r:
+                run_ids = list(
+                    db.scalars(select(AuditRun.run_id).where(AuditRun.doc_id == doc_id))
+                )
+                if run_ids:
+                    db.execute(delete(ApprovalItem).where(ApprovalItem.run_id.in_(run_ids)))
+                db.execute(delete(ApprovalItem).where(ApprovalItem.doc_id == doc_id))
+                db.execute(delete(AuditRun).where(AuditRun.doc_id == doc_id))
                 db.delete(r)
                 db.commit()
                 return True

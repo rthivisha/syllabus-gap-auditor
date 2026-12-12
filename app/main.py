@@ -500,8 +500,8 @@ def api_get_document_chunks(doc_id: str, limit: int = 10) -> List[Dict[str, Any]
 
 
 @app.post("/documents/clear-user-uploads")
-def api_clear_user_uploads(preserve_sample_prefix: str = "harness-engineering") -> Dict[str, Any]:
-    """Deletes user-uploaded documents from Pinecone & SQLite while keeping built-in demo sample books intact."""
+def api_clear_user_uploads(preserve_sample_prefix: str = "") -> Dict[str, Any]:
+    """Deletes uploaded and sample documents from Pinecone & PostgreSQL for a clean slate."""
     from app.services.db.crud import list_documents, delete_document
     from app.services.vector.pinecone_store import get_pinecone_index
 

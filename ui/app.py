@@ -217,6 +217,87 @@ def _reset_to_initial_landing() -> None:
     st.session_state.awaiting_scope = False
     st.session_state.show_sidebar_uploader = False
 
+
+def _ingest_pdf_bytes(
+    filename: str,
+    raw_bytes: bytes,
+    board_slot=None,
+    paired_video=None,
+) -> None:
+    """Streams PDF ingestion through FastAPI /documents/upload/stream and activates the document."""
+    info, up_err = None, None
+    try:
+        with requests.post(
+            f"{API_BASE}/documents/upload/stream",
+            files={"file": (filename, raw_bytes, "application/pdf")},
+            data={"user_id": st.session_state.visitor_id},
+            stream=True,
+            timeout=300,
+        ) as r:
+            for line in r.iter_lines(decode_unicode=True):
+                if not line or not line.startswith("data: "):
+                    continue
+                evt = json.loads(line[6:])
+                if evt.get("type") == "step" and board_slot is not None:
+                    render_live_ingestion_board(
+                        active_step=evt["step"],
+                        doc_name=filename,
+                        placeholder=board_slot,
+                    )
+                elif evt.get("type") == "done":
+                    info = evt["payload"]
+                elif evt.get("type") == "error":
+                    up_err = evt["text"]
+    except Exception as exc:
+        up_err = str(exc)
+
+    if up_err:
+        st.error(up_err)
+        return
+
+    if not info:
+        return
+
+    st.session_state.selected_doc_id = info["doc_id"]
+    st.session_state.selected_doc_name = info["filename"]
+    st.session_state.selected_doc_pages = info.get("page_count", "?")
+    st.session_state.selected_doc_chunks = info.get("chunk_count", "?")
+    st.session_state.uploaded_doc_id = info["doc_id"]
+    st.session_state.last_ingest_sec = info.get("elapsed_sec")
+    st.session_state.paired_sample_video = paired_video
+    st.session_state.suggested_questions = info.get("suggested_questions", [])
+    st.session_state.show_sidebar_uploader = False
+    st.session_state.messages = [
+        {
+            "role": "assistant",
+            "content": (
+                f"✅ **`{info['filename']}`** is indexed into Pinecone ({info.get('page_count', '?')} pages, "
+                f"{info.get('chunk_count', '?')} vectors).\n\n"
+                "What would you like to do next?\n"
+                "- 🎥 **Paste a YouTube lecture URL** below to verify lecture claims & surface supporting PDF details\n"
+                "- 📄 **Ask any question** about the contents of this PDF\n"
+                "- ⚡ **Ask about this project** to explore its LangGraph & Forward-RAG architecture"
+            ),
+        }
+    ]
+    if board_slot is not None:
+        render_live_ingestion_board(
+            active_step=6,
+            doc_name=info["filename"],
+            page_count=info.get("page_count"),
+            vector_count=info.get("chunk_count"),
+            elapsed_sec=info.get("elapsed_sec"),
+            placeholder=board_slot,
+        )
+    try:
+        d_res = requests.get(f"{API_BASE}/documents", timeout=15)
+        if d_res.ok:
+            st.session_state.cached_docs = d_res.json()
+    except Exception:
+        # Keep already-cached document list if FastAPI/Neon is briefly busy
+        st.session_state.setdefault("cached_docs", [])
+    st.rerun()
+
 with st.sidebar:
     st.markdown("### 📁 Document Knowledge Base")
 
@@ -263,49 +344,7 @@ with st.sidebar:
         )
         if sb_pdf is not None and st.button("🚀 Ingest PDF", type="primary", use_container_width=True, key="sidebar_ingest_btn"):
             with st.spinner(f"Indexing {sb_pdf.name} into Pinecone..."):
-                info, up_err = None, None
-                try:
-                    with requests.post(
-                        f"{API_BASE}/documents/upload/stream",
-                        files={"file": (sb_pdf.name, sb_pdf.getvalue(), "application/pdf")},
-                        data={"user_id": st.session_state.visitor_id},
-                        stream=True,
-                        timeout=300,
-                    ) as r:
-                        for line in r.iter_lines(decode_unicode=True):
-                            if not line or not line.startswith("data: "):
-                                continue
-                            evt = json.loads(line[6:])
-                            if evt.get("type") == "done":
-                                info = evt["payload"]
-                            elif evt.get("type") == "error":
-                                up_err = evt["text"]
-                except Exception as exc:
-                    up_err = str(exc)
-
-                if up_err:
-                    st.error(up_err)
-                elif info:
-                    st.session_state.selected_doc_id = info["doc_id"]
-                    st.session_state.selected_doc_name = info["filename"]
-                    st.session_state.selected_doc_pages = info.get("page_count", "?")
-                    st.session_state.selected_doc_chunks = info.get("chunk_count", "?")
-                    st.session_state.uploaded_doc_id = info["doc_id"]
-                    st.session_state.last_ingest_sec = info.get("elapsed_sec")
-                    st.session_state.suggested_questions = info.get("suggested_questions", [])
-                    st.session_state.show_sidebar_uploader = False
-                    st.session_state.messages = [
-                        {
-                            "role": "assistant",
-                            "content": (
-                                f"✅ **`{info['filename']}`** is indexed into Pinecone ({info.get('page_count', '?')} pages, "
-                                f"{info.get('chunk_count', '?')} vectors).\n\n"
-                                "- 🎥 Paste a **YouTube lecture URL** below to audit missed topics\n"
-                                "- 📄 Ask any question about this PDF or about this project"
-                            ),
-                        }
-                    ]
-                    st.rerun()
+                _ingest_pdf_bytes(sb_pdf.name, sb_pdf.getvalue())
 
     # 2. "🗑️ Clear All Knowledge" — resets UI cleanly back to initial first-load screen
     if st.button("🗑️ Clear All Knowledge", use_container_width=True, key="sidebar_clear_all_btn"):
@@ -383,8 +422,8 @@ st.markdown(
         <div>
             <div class="hero-title">⚡ Syllabus Gap Audit AI</div>
             <p class="hero-sub">
-                Inverse-RAG Coverage Auditor: PDF Parsing → Adaptive Section Chunking → Pinecone Vector Index →
-                Set-Difference Retrieval → Parallel Map-Reduce Gap Audit.
+                Forward-RAG Lecture Companion &amp; Fact-Verifier: Video Claim Segmentation → Asymmetric Pinecone Retrieval →
+                FlashRank Reranking → Grounded Citation Synthesis.
             </p>
         </div>
         <div class="engine-pill">● Engine: Gemini 2.5 + Groq + Pinecone</div>
@@ -400,8 +439,8 @@ if not st.session_state.selected_doc_id:
     st.markdown(
         """
         <div class="upload-card">
-            <h3>📥 Upload Syllabus or Textbook PDF to Run Inverse-RAG</h3>
-            <p>Drop your PDF below and click <b>Ingest & Embed</b> to index it into Pinecone, then paste any YouTube lecture URL to uncover missed topics.</p>
+            <h3>📥 Upload Reference PDF or Paper to Ground Your Lecture</h3>
+            <p>Drop your PDF below and click <b>Ingest & Embed</b> to index it into Pinecone, then paste any YouTube lecture URL to fact-check claims and surface supporting PDF mechanisms.</p>
         </div>
         """,
         unsafe_allow_html=True,
@@ -434,151 +473,36 @@ if not st.session_state.selected_doc_id:
         placeholder=board_slot,
     )
 
-    # Always-visible Ready Sample Books row (1-click instant demo without re-uploading)
-    ready_docs = [d for d in (st.session_state.get("cached_docs") or []) if d.get("status") == "ready"]
-    harness_doc = next(
-        (d for d in ready_docs if "harness" in d.get("filename", "").lower()),
-        None,
-    )
-    claude_doc = next(
-        (d for d in ready_docs if "claude" in d.get("filename", "").lower()),
-        None,
-    )
-
-    sample_buttons = []
-    if harness_doc:
-        sample_buttons.append(
-            {
-                "doc": harness_doc,
-                "label": f"📘 {harness_doc['filename']} ({harness_doc.get('page_count', 83)}p · Ready in Pinecone)",
-                "video_url": "https://www.youtube.com/watch?v=mv9kfF_kJd0",
-            }
-        )
-    if claude_doc:
-        sample_buttons.append(
-            {
-                "doc": claude_doc,
-                "label": f"📘 {claude_doc['filename']} ({claude_doc.get('page_count', 108)}p · Ready in Pinecone)",
-                "video_url": "https://www.youtube.com/watch?v=mv9kfF_kJd0",
-            }
-        )
-    # Fallback: if cached_docs is empty on cold load, still show the pre-indexed Harness PDF button
-    if not sample_buttons:
-        sample_buttons.append(
-            {
-                "doc": {
-                    "doc_id": "harness-engineering-e81b5a4855ad",
-                    "filename": "harness engineering.pdf",
-                    "page_count": 83,
-                    "chunk_count": 82,
-                },
-                "label": "📘 harness engineering.pdf (83p · Ready in Pinecone)",
-                "video_url": "https://www.youtube.com/watch?v=mv9kfF_kJd0",
-            }
-        )
+    sample_pdf_path = ROOT_DIR / "data" / "samples" / "harness_engineering.pdf"
+    paired_sample_video = {
+        "video_url": "https://www.youtube.com/watch?v=mv9kfF_kJd0",
+        "label": "📄 Load & Index Sample: harness_engineering.pdf (83p)",
+    }
 
     st.markdown(
-        '<div class="divider-label">OR TEST INSTANTLY WITH AN ALREADY-INDEXED SAMPLE BOOK</div>',
+        '<div class="divider-label">OR LOAD &amp; INDEX OUR BUNDLED SAMPLE PAPER ON-DEMAND</div>',
         unsafe_allow_html=True,
     )
-    sb_cols = st.columns(len(sample_buttons))
-    for s_idx, item in enumerate(sample_buttons):
-        doc_obj = item["doc"]
-        with sb_cols[s_idx]:
-            if st.button(item["label"], key=f"quick_sample_{doc_obj['doc_id']}", use_container_width=True):
-                st.session_state.selected_doc_id = doc_obj["doc_id"]
-                st.session_state.selected_doc_name = doc_obj["filename"]
-                st.session_state.selected_doc_pages = doc_obj.get("page_count", 83)
-                st.session_state.selected_doc_chunks = doc_obj.get("chunk_count", 82)
-                st.session_state.paired_sample_video = {
-                    "video_url": item["video_url"],
-                    "label": item["label"],
-                }
-                st.session_state.suggested_questions = [
-                    f"Summarize the key topics covered in {doc_obj['filename']}",
-                    "What are the core architectural principles in this PDF?",
-                    "How does this Syllabus Gap Audit AI project work?",
-                    f"Audit this YouTube lecture against the whole book: {item['video_url']}",
-                ]
-                st.session_state.messages = [
-                    {
-                        "role": "assistant",
-                        "content": (
-                            f"✅ Activated **`{doc_obj['filename']}`** ({doc_obj.get('page_count', 83)} pages, "
-                            f"{doc_obj.get('chunk_count', 82)} vectors in Pinecone).\n\n"
-                            f"- 🎥 **Paired Demo Lecture:** `{item['video_url']}`\n"
-                            "- 📄 Ask any question about this PDF, ask about this project, or click **▶️ Audit Paired Lecture** above!"
-                        ),
-                    }
-                ]
-                st.rerun()
+    if st.button(
+        "📄 Load & Index Sample: harness_engineering.pdf (83p)",
+        key="quick_sample_harness_engineering",
+        use_container_width=True,
+        disabled=not sample_pdf_path.exists(),
+    ):
+        with st.spinner("Indexing sample PDF into Pinecone (Stages 01–05)..."):
+            _ingest_pdf_bytes(
+                sample_pdf_path.name,
+                sample_pdf_path.read_bytes(),
+                board_slot=board_slot,
+                paired_video=paired_sample_video,
+            )
 
     if uploaded_pdf is not None and ingest_btn:
-        info, up_err = None, None
-        try:
-            with requests.post(
-                f"{API_BASE}/documents/upload/stream",
-                files={"file": (uploaded_pdf.name, uploaded_pdf.getvalue(), "application/pdf")},
-                data={"user_id": st.session_state.visitor_id},
-                stream=True,
-                timeout=300,
-            ) as r:
-                for line in r.iter_lines(decode_unicode=True):
-                    if not line or not line.startswith("data: "):
-                        continue
-                    evt = json.loads(line[6:])
-                    if evt.get("type") == "step":
-                        render_live_ingestion_board(
-                            active_step=evt["step"],
-                            doc_name=uploaded_pdf.name,
-                            placeholder=board_slot,
-                        )
-                    elif evt.get("type") == "done":
-                        info = evt["payload"]
-                    elif evt.get("type") == "error":
-                        up_err = evt["text"]
-        except Exception as exc:
-            up_err = str(exc)
-
-        if up_err:
-            st.error(up_err)
-        elif info:
-            st.session_state.selected_doc_id = info["doc_id"]
-            st.session_state.selected_doc_name = info["filename"]
-            st.session_state.selected_doc_pages = info.get("page_count", "?")
-            st.session_state.selected_doc_chunks = info.get("chunk_count", "?")
-            st.session_state.last_ingest_sec = info.get("elapsed_sec")
-            st.session_state.paired_sample_video = None
-            st.session_state.suggested_questions = info.get("suggested_questions", [])
-            st.session_state.messages = [
-                {
-                    "role": "assistant",
-                    "content": (
-                        f"✅ **`{info['filename']}`** is indexed into Pinecone ({info.get('page_count', '?')} pages, "
-                        f"{info.get('chunk_count', '?')} vectors).\n\n"
-                        "What would you like to do next?\n"
-                        "- 🎥 **Paste a YouTube lecture URL** below to audit which topics from this PDF the video missed\n"
-                        "- 📄 **Ask any question** about the contents of this PDF\n"
-                        "- ⚡ **Ask about this project** to explore its LangGraph & Inverse-RAG architecture"
-                    ),
-                }
-            ]
-            render_live_ingestion_board(
-                active_step=6,
-                doc_name=info["filename"],
-                page_count=info.get("page_count"),
-                vector_count=info.get("chunk_count"),
-                elapsed_sec=info.get("elapsed_sec"),
-                placeholder=board_slot,
-            )
-            try:
-                d_res = requests.get(f"{API_BASE}/documents", timeout=15)
-                if d_res.ok:
-                    st.session_state.cached_docs = d_res.json()
-            except Exception:
-                # Keep already-cached document list if FastAPI/Neon is briefly busy
-                st.session_state.setdefault("cached_docs", [])
-            st.rerun()
+        _ingest_pdf_bytes(
+            uploaded_pdf.name,
+            uploaded_pdf.getvalue(),
+            board_slot=board_slot,
+        )
 
 # ==============================================================================
 # STATE 2: REACTIVE AUDIT & CHAT WORKSPACE (Appears after PDF is active)
@@ -602,11 +526,11 @@ else:
                     st.rerun()
 
     # If a sample book was picked, offer its paired YouTube lecture URL as a 1-click audit trigger
-    if st.session_state.paired_sample_video and not st.session_state.messages:
+    if st.session_state.paired_sample_video and len(st.session_state.messages) <= 1:
         sp = st.session_state.paired_sample_video
         c1, c2 = st.columns([3, 1.3], vertical_alignment="center")
         with c1:
-            st.info(f"**Paired Lecture Ready:** `{sp['video_url']}` — Click to audit which topics from **{st.session_state.selected_doc_name}** this video missed.")
+            st.info(f"**Paired Lecture Ready:** `{sp['video_url']}` — Click to fact-check lecture claims against **{st.session_state.selected_doc_name}** and surface supporting PDF mechanisms.")
         with c2:
             if st.button("▶️ Audit Paired Lecture", type="primary", use_container_width=True):
                 st.session_state.queued_pill_prompt = f"Audit this lecture against the whole book: {sp['video_url']}"
