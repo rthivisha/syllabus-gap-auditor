@@ -1,5 +1,6 @@
 import hashlib
 import json
+import re
 import sqlite3
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
@@ -12,6 +13,16 @@ from app.services.db.repository import log_audit_event, save_document_record
 from app.services.retrieval.pinecone_service import PineconeService
 
 PDF_INDEX_VERSION = 2
+
+
+def build_safe_doc_id(filename: str, content_bytes: bytes, version: str = "v4") -> str:
+    """Builds a deterministic, bounded-length doc_id that always fits inside VARCHAR(64)."""
+    stem = Path(filename).stem.lower()
+    slug = re.sub(r"[^a-z0-9]+", "-", stem).strip("-")
+    # Cap slug at 40 chars so slug + "-v4-" (4) + hash (10) = max 54 chars (< VARCHAR(64))
+    short_slug = slug[:40].rstrip("-") or "document"
+    digest = hashlib.sha256(content_bytes).hexdigest()[:10]
+    return f"{short_slug}-{version}-{digest}"
 
 
 def _compute_doc_id(file_path: Path) -> str:

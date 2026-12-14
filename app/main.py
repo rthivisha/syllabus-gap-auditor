@@ -28,6 +28,7 @@ from app.gateway.client import get_extraction_llm, sanitize_error_message, use_u
 from app.ingestion.processor import (
     PDF_INDEX_VERSION,
     _compute_doc_id,
+    build_safe_doc_id,
     ingest_pdf_document,
 )
 from app.agents.nodes.scope_router import resolve_audit_scope
@@ -584,9 +585,7 @@ async def api_upload_document_stream(
                 yield f"data: {json.dumps({'type': 'error', 'text': 'Invalid or empty PDF file.'})}\n\n"
                 return
 
-            content_hash = hashlib.sha256(raw_bytes).hexdigest()[:10]
-            stem = Path(filename).stem.lower().replace(" ", "-")
-            doc_id = f"{stem}-v4-{content_hash}"
+            doc_id = build_safe_doc_id(filename, raw_bytes, version="v4")
 
             from app.services.db.repository import get_document
             existing_doc = get_document(doc_id)

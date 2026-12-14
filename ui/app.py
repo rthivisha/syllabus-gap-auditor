@@ -473,7 +473,17 @@ if not st.session_state.selected_doc_id:
         placeholder=board_slot,
     )
 
-    sample_pdf_path = ROOT_DIR / "data" / "samples" / "harness_engineering.pdf"
+    sample_pdf_path = next(
+        (
+            p
+            for p in (
+                ROOT_DIR / "data" / "samples" / "harness_engineering.pdf",
+                ROOT_DIR / "DATA" / "samples" / "harness_engineering.pdf",
+            )
+            if p.exists()
+        ),
+        ROOT_DIR / "data" / "samples" / "harness_engineering.pdf",
+    )
     paired_sample_video = {
         "video_url": "https://www.youtube.com/watch?v=mv9kfF_kJd0",
         "label": "📄 Load & Index Sample: harness_engineering.pdf (83p)",

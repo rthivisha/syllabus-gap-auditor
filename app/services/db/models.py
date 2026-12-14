@@ -23,7 +23,7 @@ class DocumentRecord(Base):
 
     __tablename__ = "documents"
 
-    doc_id: Mapped[str] = mapped_column(String(64), primary_key=True, default=_uuid)
+    doc_id: Mapped[str] = mapped_column(String(160), primary_key=True, default=_uuid)
     doc_name: Mapped[str] = mapped_column(String(255), nullable=False)
     file_path: Mapped[str] = mapped_column(Text, nullable=False)
     page_count: Mapped[int] = mapped_column(Integer, default=0)
@@ -53,7 +53,7 @@ class AuditRun(Base):
     session_id: Mapped[str] = mapped_column(String(64), index=True, nullable=False)
     user_id: Mapped[str] = mapped_column(String(100), default="default_user")
     doc_id: Mapped[str] = mapped_column(
-        String(64), ForeignKey("documents.doc_id"), nullable=False
+        String(160), ForeignKey("documents.doc_id"), nullable=False
     )
     video_id: Mapped[str] = mapped_column(String(64), nullable=False)
     video_url: Mapped[str] = mapped_column(Text, nullable=False)
@@ -118,7 +118,7 @@ class ApprovalItem(Base):
     run_id: Mapped[str] = mapped_column(
         String(64), ForeignKey("audit_runs.run_id"), index=True
     )
-    doc_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    doc_id: Mapped[str] = mapped_column(String(160), nullable=False)
     topic_title: Mapped[str] = mapped_column(String(255), nullable=False)
     book_snippet: Mapped[str] = mapped_column(Text, nullable=False)
     page_number: Mapped[int] = mapped_column(Integer, default=1)

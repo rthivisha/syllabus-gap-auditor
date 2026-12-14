@@ -57,6 +57,13 @@ def init_db() -> None:
                         "INTEGER NOT NULL DEFAULT 1"
                     )
                 )
+                for tbl in ("documents", "audit_runs", "approvals"):
+                    connection.execute(
+                        text(
+                            f"ALTER TABLE {tbl} "
+                            "ALTER COLUMN doc_id TYPE VARCHAR(160)"
+                        )
+                    )
         except Exception:
             pass
 
