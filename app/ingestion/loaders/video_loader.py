@@ -7,10 +7,15 @@ import unicodedata
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-import yt_dlp
 from app.config import get_settings
 from app.guardrails.rails import check_media_guard, sanitize_transcript_text
 from app.ingestion.chunking.splitter import format_mmss, merge_multimodal_windows
+
+GEMINI_VIDEO_FALLBACK_MODELS = [
+    "gemini-2.5-flash",
+    "gemini-2.5-flash-lite",
+    "gemini-2.0-flash",
+]
 
 
 def extract_video_id(source: str) -> str:
@@ -102,11 +107,13 @@ def _extract_windows_via_gemini_youtube(
     source_url: str,
     window_sec: int = 25,
     user_gemini_key: Optional[str] = None,
-) -> tuple[Optional[List[Dict[str, Any]]], str]:
+) -> tuple[Optional[List[Dict[str, Any]]], str, str]:
     """
     Tier 2 Fallback (Cloud-Safe, Zero Caption Requirement):
-    Passes the public YouTube URL directly to Gemini 2.5 Flash via Part.from_uri,
-    extracting both spoken lecture content and on-screen slide text in [MM:SS] intervals.
+    Passes the public YouTube URL across a multi-model Gemini fallback chain
+    (gemini-2.5-flash -> gemini-2.5-flash-lite -> gemini-2.0-flash) via Part.from_uri,
+    extracting spoken lecture content and on-screen slide text in [MM:SS] intervals.
+    Returns (windows, status_msg, model_used).
     """
     from app.gateway.client import _USER_GEMINI_KEY, sanitize_error_message
 
@@ -119,7 +126,11 @@ def _extract_windows_via_gemini_youtube(
         or ""
     ).strip()
     if not api_key:
-        return None, "YouTube captions were blocked on cloud IP and GEMINI_API_KEY is not configured for video fallback."
+        return (
+            None,
+            "YouTube captions were blocked on cloud IP and GEMINI_API_KEY is not configured for video fallback.",
+            "none",
+        )
 
     try:
         from google import genai
@@ -138,19 +149,49 @@ def _extract_windows_via_gemini_youtube(
             "- Do not include markdown headers, bullet points, or intro/outro commentary."
         )
 
-        response = client.models.generate_content(
-            model="gemini-2.5-flash",
-            contents=[
-                types.Part.from_uri(
-                    file_uri=canonical_url,
-                    mime_type="video/mp4",
-                ),
-                prompt,
-            ],
-        )
-        raw_text = (response.text or "").strip()
+        raw_text = ""
+        used_model = GEMINI_VIDEO_FALLBACK_MODELS[0]
+        last_err: Optional[Exception] = None
+
+        for model_name in GEMINI_VIDEO_FALLBACK_MODELS:
+            for attempt in range(2):
+                try:
+                    response = client.models.generate_content(
+                        model=model_name,
+                        contents=[
+                            types.Part.from_uri(
+                                file_uri=canonical_url,
+                                mime_type="video/mp4",
+                            ),
+                            prompt,
+                        ],
+                    )
+                    candidate_text = (getattr(response, "text", None) or "").strip()
+                    if candidate_text:
+                        raw_text = candidate_text
+                        used_model = model_name
+                        break
+                except Exception as model_exc:
+                    last_err = model_exc
+                    err_str = str(model_exc)
+                    is_transient = any(
+                        code in err_str
+                        for code in ("503", "429", "UNAVAILABLE", "RESOURCE_EXHAUSTED", "DEADLINE_EXHAUSTED")
+                    )
+                    print(f"[GEMINI VIDEO WARN] {model_name} attempt {attempt + 1} failed: {err_str[:160]}")
+                    if is_transient and attempt == 0:
+                        time.sleep(1.5)
+                        continue
+                    break
+            if raw_text:
+                break
+
         if not raw_text:
-            return None, "Gemini video analyzer returned empty content for this URL."
+            err_msg = sanitize_error_message(
+                f"Gemini YouTube URL extraction failed across fallback models: {last_err}"
+            )
+            print(f"[GEMINI VIDEO ERROR] {err_msg}")
+            return None, err_msg, used_model
 
         line_pattern = re.compile(r"^\[?(\d{1,2}:\d{2}(?::\d{2})?)\]?\s*[-–:]?\s*(.+)$")
         parsed_entries: List[Dict[str, Any]] = []
@@ -183,13 +224,15 @@ def _extract_windows_via_gemini_youtube(
                     parsed_entries[-1]["speech_text"] += f" {extra}"
 
         if parsed_entries:
-            print(f"[GEMINI VIDEO FALLBACK] Extracted {len(parsed_entries)} timestamped windows from YouTube URL.")
-            return parsed_entries, "OK"
-        return None, "Could not parse timestamped intervals from Gemini video output."
+            print(
+                f"[GEMINI VIDEO FALLBACK] Extracted {len(parsed_entries)} timestamped windows via {used_model}."
+            )
+            return parsed_entries, "OK", used_model
+        return None, "Could not parse timestamped intervals from Gemini video output.", used_model
     except Exception as exc:
         err_msg = sanitize_error_message(f"Gemini YouTube URL extraction failed: {exc}")
         print(f"[GEMINI VIDEO ERROR] {err_msg}")
-        return None, err_msg
+        return None, err_msg, "none"
 
 
 def parse_video_source(
@@ -200,11 +243,11 @@ def parse_video_source(
     """
     2-Tier Cloud-Safe Video Ingestion with Disk Cache:
     0. Instant disk cache hit by video_id (~0.01s).
-    1. Fast `youtube-transcript-api` (~1.5s, 0 LLM tokens, skips slow yt-dlp).
-    2. Automatic Fallback to Gemini 2.5 Flash native YouTube `file_uri` -> [MM:SS] 25s windows.
+    1. Fast `youtube-transcript-api` (~1.5s, 0 LLM tokens).
+    2. Automatic Fallback across Gemini models (`2.5-flash` -> `2.5-flash-lite` -> `2.0-flash`).
     """
     t_total = time.perf_counter()
-    timings: Dict[str, float] = {}
+    timings: Dict[str, Any] = {}
 
     settings = get_settings()
     video_id = extract_video_id(source)
@@ -227,7 +270,7 @@ def parse_video_source(
     title = f"YouTube Lecture ({video_id})"
     duration = 0.0
 
-    # Tier 1: Fast Captions first (skip slow yt-dlp metadata call on cloud IPs)
+    # Tier 1: Fast Captions first
     t0 = time.perf_counter()
     raw_segs = _fetch_youtube_captions_fast(video_id) if is_url else None
     ocr_slides: List[Dict[str, Any]] = []
@@ -270,14 +313,14 @@ def parse_video_source(
         )
         timings["window_merge_sec"] = round(time.perf_counter() - t_merge, 2)
     else:
-        windows, fallback_err = _extract_windows_via_gemini_youtube(
+        windows, fallback_err, used_model = _extract_windows_via_gemini_youtube(
             source,
             window_sec=settings.WINDOW_SECONDS,
             user_gemini_key=user_gemini_key,
         )
         windows = windows or []
         timings["transcription_sec"] = round(time.perf_counter() - t0, 2)
-        timings["transcription_mode"] = "gemini_2.5_flash_youtube_uri"
+        timings["transcription_mode"] = f"{used_model.replace('-', '_')}_youtube_uri"
 
         if not windows:
             return {
@@ -324,7 +367,6 @@ def parse_raw_transcript_text(
 ) -> Dict[str, Any]:
     cleaned = sanitize_transcript_text(transcript_text).strip()
     words = cleaned.split()
-    # Chunk every ~60 words as a synthetic 25-second window
     segs = []
     for idx in range(0, len(words), 60):
         start_sec = (idx // 60) * 25.0
