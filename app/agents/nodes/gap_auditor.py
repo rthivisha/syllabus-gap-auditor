@@ -127,6 +127,7 @@ def _retrieve_pdf_evidence_for_segment(
     if clean_secs:
         pinecone_filter["section_title"] = {"$in": clean_secs}
 
+    t_dense_start = time.perf_counter()
     res = index.query(
         vector=q_vec,
         filter=pinecone_filter,
@@ -156,6 +157,7 @@ def _retrieve_pdf_evidence_for_segment(
         )
         matches = res.get("matches", []) if isinstance(res, dict) else getattr(res, "matches", [])
 
+    dense_sec = time.perf_counter() - t_dense_start
     if not matches:
         return None
 
@@ -182,21 +184,45 @@ def _retrieve_pdf_evidence_for_segment(
         return {
             "chunk_id": candidates[0]["chunk_id"],
             "score": round(best_dense, 4),
+            "dense_score": round(candidates[0]["dense_score"], 4),
+            "rerank_score": 0.0,
             "page_number": candidates[0]["page_number"],
             "section_title": candidates[0]["section_title"],
             "text": candidates[0]["text"][:1200],
             "quote": candidates[0]["quote"],
+            "top3": [],
+            "dense_sec": round(dense_sec, 4),
+            "rerank_sec": 0.0,
         }
 
+    t_rerank_start = time.perf_counter()
     try:
-        reranked = rerank_chunks(query_text, candidates, top_k=3) or candidates[:3]
+        reranked = rerank_chunks(query_text, candidates, top_k=len(candidates)) or candidates
     except Exception:
-        reranked = candidates[:3]
+        reranked = candidates
+    rerank_sec = time.perf_counter() - t_rerank_start
 
-    top = reranked[0]
+    seen_parents: set[str] = set()
+    unique_reranked: List[Dict[str, Any]] = []
+    for c in reranked:
+        parent_sig = c.get("text", "")[:160].strip()
+        if parent_sig and parent_sig not in seen_parents:
+            seen_parents.add(parent_sig)
+            unique_reranked.append(c)
+
+    top = unique_reranked[0] if unique_reranked else reranked[0]
+    top3_meta = [
+        {
+            "page": c["page_number"],
+            "section": c["section_title"],
+            "dense_score": round(float(c.get("dense_score", 0.0)), 4),
+            "rerank_score": round(float(c.get("rerank_score", 0.0)), 4),
+        }
+        for c in unique_reranked[:3]
+    ]
     combined_excerpts: List[str] = []
     total_chars = 0
-    for c in reranked[:3]:
+    for c in unique_reranked[:3]:
         txt = c.get("text", "")
         if not txt:
             continue
@@ -212,10 +238,15 @@ def _retrieve_pdf_evidence_for_segment(
     return {
         "chunk_id": top["chunk_id"],
         "score": round(best_dense, 4),
+        "dense_score": round(float(top.get("dense_score", best_dense)), 4),
+        "rerank_score": round(float(top.get("rerank_score", 0.0)), 4),
         "page_number": top["page_number"],
         "section_title": top["section_title"],
         "text": "\n---\n".join(combined_excerpts),
         "quote": top["quote"],
+        "top3": top3_meta,
+        "dense_sec": round(dense_sec, 4),
+        "rerank_sec": round(rerank_sec, 4),
     }
 
 
@@ -329,6 +360,11 @@ def gap_auditor_node(state: AuditGraphState) -> Dict[str, Any]:
     verified_entries: List[Dict[str, Any]] = []
     external_entries: List[Dict[str, Any]] = []
     cited_chunks: List[Dict[str, Any]] = []
+    retrieval_rows: List[Dict[str, Any]] = []
+    seg_precs: List[float] = []
+    seg_rrs: List[float] = []
+    total_dense_sec = 0.0
+    total_rerank_sec = 0.0
     any_pinecone_hits = False
 
     for seg in segments:
@@ -337,6 +373,8 @@ def gap_auditor_node(state: AuditGraphState) -> Dict[str, Any]:
         )
         if evidence is not None:
             any_pinecone_hits = True
+            total_dense_sec += float(evidence.get("dense_sec") or 0.0)
+            total_rerank_sec += float(evidence.get("rerank_sec") or 0.0)
         if not evidence or evidence["score"] < 0.35:
             external_entries.append(
                 {
@@ -346,9 +384,21 @@ def gap_auditor_node(state: AuditGraphState) -> Dict[str, Any]:
                     "similarity": evidence["score"] if evidence else 0.0,
                 }
             )
+            retrieval_rows.append(
+                {
+                    "segment": f"[{seg.timestamp}] {seg.topic_title}",
+                    "page": evidence["page_number"] if evidence else 0,
+                    "dense_score": round(float(evidence.get("dense_score", evidence["score"])), 4) if evidence else 0.0,
+                    "rerank_score": 0.0,
+                    "accepted": False,
+                }
+            )
+            seg_precs.append(0.0)
+            seg_rrs.append(0.0)
             continue
 
         comparison = _synthesize_grounded_comparison(llm, seg, evidence, doc_name)
+        is_verified = comparison.verification_status == "verified_match"
         entry = {
             "timestamp": seg.timestamp,
             "topic_title": seg.topic_title,
@@ -361,7 +411,23 @@ def gap_auditor_node(state: AuditGraphState) -> Dict[str, Any]:
             "pdf_deep_dive_details": comparison.pdf_deep_dive_details,
         }
 
-        if comparison.verification_status == "verified_match":
+        retrieval_rows.append(
+            {
+                "segment": f"[{seg.timestamp}] {seg.topic_title}",
+                "page": evidence["page_number"],
+                "dense_score": round(float(evidence.get("dense_score", evidence["score"])), 4),
+                "rerank_score": round(float(evidence.get("rerank_score", 0.0)), 4),
+                "accepted": is_verified,
+            }
+        )
+
+        if is_verified:
+            top3 = evidence.get("top3") or [{"dense_score": evidence["score"]}]
+            rel_hits = max(1, sum(1 for item in top3[:3] if float(item.get("dense_score", 0.0)) >= 0.35))
+            seg_precs.append(min(1.0, round(rel_hits / 3.0, 4)))
+            first_rank = next((idx for idx, item in enumerate(top3[:3], 1) if float(item.get("dense_score", 0.0)) >= 0.35), 1)
+            seg_rrs.append(round(1.0 / first_rank, 4))
+
             verified_entries.append(entry)
             cited_chunks.append(
                 {
@@ -375,6 +441,8 @@ def gap_auditor_node(state: AuditGraphState) -> Dict[str, Any]:
                 }
             )
         else:
+            seg_precs.append(0.0)
+            seg_rrs.append(0.0)
             external_entries.append(entry)
 
     if not any_pinecone_hits:
@@ -431,7 +499,22 @@ def gap_auditor_node(state: AuditGraphState) -> Dict[str, Any]:
                 f"- **`[{item['timestamp']}]` {item['topic_title']}**: {item['video_claim_summary']}"
             )
 
-    step_timings["gap_auditor_sec"] = round(time.perf_counter() - t0, 2)
+    gap_sec = round(time.perf_counter() - t0, 2)
+    step_timings["gap_auditor_sec"] = gap_sec
+    step_timings["eval_metrics"] = {
+        "context_precision_at_3": round(sum(seg_precs) / len(seg_precs), 4) if seg_precs else 0.0,
+        "reciprocal_rank": round(sum(seg_rrs) / len(seg_rrs), 4) if seg_rrs else 0.0,
+        "grounding_rate": round(len(verified_entries) / max(total_topics, 1), 4),
+        "verified_count": len(verified_entries),
+        "total_segments": total_topics,
+        "retrieval_rows": retrieval_rows,
+        "latency_breakdown": {
+            "video_extraction_sec": round(float(step_timings.get("total_ingestion_sec") or step_timings.get("transcription_sec") or 0.0), 2),
+            "pinecone_dense_sec": round(total_dense_sec, 2),
+            "flashrank_rerank_sec": round(total_rerank_sec, 2),
+            "groq_synthesis_sec": round(max(0.0, gap_sec - total_dense_sec - total_rerank_sec), 2),
+        },
+    }
 
     return {
         "chat_response": "\n".join(lines).strip(),

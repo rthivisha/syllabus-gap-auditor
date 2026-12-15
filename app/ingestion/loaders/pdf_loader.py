@@ -4,7 +4,7 @@ import re
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import fitz  # PyMuPDF
 
@@ -207,6 +207,21 @@ def load_pdf_sections(pdf_path: Path, max_ocr_pages: int = 25) -> Dict[str, Any]
                     rec["ocr_applied"] = True
 
     # Group pages into structured sections for build_hierarchical_chunks()
+    sections = build_sections_from_page_records(page_records, toc_page_map=toc_page_map)
+
+    return {
+        "page_count": page_count,
+        "ocr_pages_processed": len(ocr_candidates),
+        "sections": sections,
+    }
+
+
+def build_sections_from_page_records(
+    page_records: List[Dict[str, Any]],
+    toc_page_map: Optional[Dict[int, str]] = None,
+) -> List[Dict[str, Any]]:
+    """Groups cleaned page records into heading-scoped sections."""
+    toc_map = toc_page_map or {}
     sections: List[Dict[str, Any]] = []
     current_title = "Overview"
     current_pages: List[Dict[str, Any]] = []
@@ -216,8 +231,8 @@ def load_pdf_sections(pdf_path: Path, max_ocr_pages: int = 25) -> Dict[str, Any]
         if len(txt) < 60:
             continue
 
-        pno = rec["page_number"]
-        resolved_title = toc_page_map.get(pno)
+        pno = int(rec["page_number"])
+        resolved_title = toc_map.get(pno)
 
         if not resolved_title:
             first_lines = [
@@ -263,8 +278,43 @@ def load_pdf_sections(pdf_path: Path, max_ocr_pages: int = 25) -> Dict[str, Any]
             }
         )
 
+    return sections
+
+
+def build_sections_from_raw_pages(
+    pages: List[Dict[str, Any]],
+    page_count: Optional[int] = None,
+) -> Dict[str, Any]:
+    """Applies Stage 02 boilerplate/TOC filtering and section grouping to client-extracted pages."""
+    raw_texts = [str(p.get("text") or "") for p in pages]
+    boilerplate_lines = _detect_recurring_boilerplate(raw_texts)
+    page_records: List[Dict[str, Any]] = []
+
+    for idx, page in enumerate(pages):
+        pno = int(page.get("page_number") or (idx + 1))
+        cleaned_lines = [
+            ln.strip()
+            for ln in str(page.get("text") or "").splitlines()
+            if ln.strip()
+            and not ln.strip().isdigit()
+            and ln.strip().lower() not in boilerplate_lines
+        ]
+        body_text = "\n".join(cleaned_lines).strip()
+        if _is_toc_or_front_matter(body_text):
+            continue
+        page_records.append(
+            {
+                "page_number": pno,
+                "text": body_text,
+                "has_tables": False,
+                "ocr_applied": False,
+            }
+        )
+
+    sections = build_sections_from_page_records(page_records)
+    resolved_count = page_count or max((int(p.get("page_number") or 0) for p in pages), default=len(pages))
     return {
-        "page_count": page_count,
-        "ocr_pages_processed": len(ocr_candidates),
+        "page_count": int(resolved_count),
+        "ocr_pages_processed": 0,
         "sections": sections,
     }

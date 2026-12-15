@@ -2,15 +2,21 @@ import hashlib
 import json
 import re
 import sqlite3
+import time
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
 from app.config import get_settings
 from app.ingestion.chunking.splitter import build_hierarchical_chunks
-from app.ingestion.loaders.pdf_loader import load_pdf_sections
+from app.ingestion.loaders.pdf_loader import (
+    build_sections_from_raw_pages,
+    load_pdf_sections,
+)
 from app.ingestion.loaders.video_loader import extract_video_id, parse_video_source
-from app.services.db.repository import log_audit_event, save_document_record
+from app.services.db.crud import register_document
+from app.services.db.repository import get_document, log_audit_event, save_document_record
 from app.services.retrieval.pinecone_service import PineconeService
+from app.services.vector.pinecone_store import upsert_document_chunks
 
 PDF_INDEX_VERSION = 2
 
@@ -23,6 +29,234 @@ def build_safe_doc_id(filename: str, content_bytes: bytes, version: str = "v4") 
     short_slug = slug[:40].rstrip("-") or "document"
     digest = hashlib.sha256(content_bytes).hexdigest()[:10]
     return f"{short_slug}-{version}-{digest}"
+
+
+_BOILERPLATE_TITLES = {
+    "figures and tables",
+    "table of contents",
+    "contents",
+    "overview",
+    "dailydoseofds.com",
+}
+
+
+def filter_substantive_chunks(child_chunks: List[Dict[str, Any]], min_chars: int = 180) -> List[Dict[str, Any]]:
+    """Drops image-only divider pages & header-only stubs unless no chunks meet the threshold."""
+    clean = [
+        c
+        for c in child_chunks
+        if len(str(c.get("text") or c.get("parent_text") or "").strip()) >= min_chars
+    ]
+    return clean if clean else child_chunks
+
+
+def extract_clean_section_titles(sections: List[Dict[str, Any]]) -> List[str]:
+    """Returns deduplicated, non-boilerplate section titles from extracted PDF sections."""
+    return list(
+        dict.fromkeys(
+            s["section_title"]
+            for s in sections
+            if s.get("section_title")
+            and len(s["section_title"].strip()) >= 5
+            and s["section_title"].strip().lower() not in _BOILERPLATE_TITLES
+            and "dailydoseofds" not in s["section_title"].lower()
+        )
+    )
+
+
+def build_starter_prompts(filename: str, section_titles: List[str]) -> List[str]:
+    """Generates default starter prompts anchored on the PDF's top extracted sections."""
+    top_sec = section_titles[0] if section_titles else "the core chapters"
+    second_sec = section_titles[1] if len(section_titles) > 1 else "key architectures"
+    return [
+        f"Summarize the key topics covered in {filename}",
+        f"Explain '{top_sec}' from this PDF",
+        f"What are the key concepts in '{second_sec}'?",
+        "How does this Syllabus Gap Audit AI project work?",
+    ]
+
+
+def _index_v4_sections(
+    doc_id: str,
+    clean_name: str,
+    sections: List[Dict[str, Any]],
+    page_count: int,
+    ocr_pages: int,
+    uploaded_by: str,
+    t0: float,
+    batch_size: int = 64,
+    step_cb: Optional[Callable[[int, str], None]] = None,
+    append_mode: bool = False,
+) -> Dict[str, Any]:
+    """Runs Stages 03-05 (chunking, 64-batch BGE embedding + Pinecone upsert, Neon registration)."""
+    child_chunks = build_hierarchical_chunks(doc_id=doc_id, sections=sections)
+    clean_chunks = filter_substantive_chunks(child_chunks)
+    if not clean_chunks:
+        raise ValueError("No substantive selectable text found in this PDF.")
+
+    prior_doc = (get_document(doc_id) or {}) if append_mode else {}
+    prior_chunk_count = int(prior_doc.get("chunk_count") or 0) if append_mode else 0
+    prior_page_count = int(prior_doc.get("page_count") or 0) if append_mode else 0
+    effective_page_count = max(int(page_count or 0), prior_page_count)
+
+    print(f"[INGEST STAGE 03] Coalesced {len(clean_chunks)} adaptive chunks for {clean_name}...")
+    if step_cb:
+        step_cb(3, f"Coalesced {len(clean_chunks)} adaptive chunks...")
+
+    print(f"[INGEST STAGE 04-05] Embedding & upserting in batches of {batch_size} for {clean_name}...")
+    if step_cb:
+        step_cb(4, f"Generating 768-d BGE embeddings (batches of {batch_size})...")
+
+    added_chunks = upsert_document_chunks(
+        doc_id=doc_id,
+        filename=clean_name,
+        chunks=clean_chunks,
+        batch_size=batch_size,
+        progress_cb=(lambda msg: step_cb(5, msg)) if step_cb else None,
+        id_offset=prior_chunk_count,
+    )
+
+    new_titles = extract_clean_section_titles(sections)
+    if append_mode:
+        prior_titles = [
+            (s.get("section_title", "") if isinstance(s, dict) else str(s)).strip()
+            for s in (prior_doc.get("sections") or [])
+        ]
+        section_titles = list(dict.fromkeys([t for t in (prior_titles + new_titles) if t]))
+        starter_prompts = prior_doc.get("suggested_questions") or build_starter_prompts(clean_name, section_titles)
+    else:
+        section_titles = new_titles
+        starter_prompts = build_starter_prompts(clean_name, section_titles)
+
+    total_chunk_count = prior_chunk_count + added_chunks
+
+    register_document(
+        doc_id=doc_id,
+        filename=clean_name,
+        page_count=effective_page_count,
+        chunk_count=total_chunk_count,
+        section_titles=section_titles,
+        status="ready",
+        uploaded_by=uploaded_by,
+        suggested_questions=starter_prompts,
+    )
+
+    return {
+        "status": "ready",
+        "doc_id": doc_id,
+        "filename": clean_name,
+        "doc_name": clean_name,
+        "page_count": effective_page_count,
+        "chunk_count": total_chunk_count,
+        "ocr_pages_processed": ocr_pages,
+        "sections": section_titles[:12],
+        "suggested_questions": starter_prompts,
+        "elapsed_sec": round(time.perf_counter() - t0, 2),
+        "from_cache": False,
+    }
+
+
+def process_and_index_pdf(
+    file_bytes: bytes,
+    filename: str,
+    uploaded_by: str = "local_cli",
+) -> Dict[str, Any]:
+    """Runs the full v4 PDF extraction, chunking, Pinecone indexing, and Neon registration pipeline."""
+    if not filename.lower().endswith(".pdf") or not file_bytes:
+        raise ValueError("Invalid or empty PDF file.")
+
+    t0 = time.perf_counter()
+    clean_name = Path(filename.replace("\\", "/")).name
+    doc_id = build_safe_doc_id(clean_name, file_bytes, version="v4")
+
+    existing_doc = get_document(doc_id)
+    if existing_doc and existing_doc.get("status") == "ready" and existing_doc.get("chunk_count", 0) > 0:
+        return {
+            "status": "ready",
+            "doc_id": doc_id,
+            "filename": clean_name,
+            "doc_name": clean_name,
+            "page_count": existing_doc.get("page_count", 0),
+            "chunk_count": existing_doc.get("chunk_count", 0),
+            "sections": existing_doc.get("sections", [])[:12],
+            "suggested_questions": existing_doc.get("suggested_questions", []),
+            "elapsed_sec": round(time.perf_counter() - t0, 2),
+            "from_cache": True,
+        }
+
+    data_dir = get_settings().DATA_DIR
+    data_dir.mkdir(parents=True, exist_ok=True)
+    dest = data_dir / clean_name
+    dest.write_bytes(file_bytes)
+
+    parsed_pdf = load_pdf_sections(dest)
+    return _index_v4_sections(
+        doc_id=doc_id,
+        clean_name=clean_name,
+        sections=parsed_pdf["sections"],
+        page_count=parsed_pdf["page_count"],
+        ocr_pages=parsed_pdf.get("ocr_pages_processed", 0),
+        uploaded_by=uploaded_by,
+        t0=t0,
+        batch_size=64,
+    )
+
+
+def ingest_preextracted_pages(
+    doc_name: str,
+    page_count: int = 0,
+    pages: Optional[List[Dict[str, Any]]] = None,
+    uploaded_by: str = "streamlit_client",
+    step_cb: Optional[Callable[[int, str], None]] = None,
+    existing_doc_id: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Runs Stages 02-05 on client-extracted PDF.js pages (supports background append via existing_doc_id)."""
+    pages_list = pages or []
+    if not doc_name or not pages_list:
+        raise ValueError("No pre-extracted pages provided.")
+
+    t0 = time.perf_counter()
+    clean_name = Path(doc_name.replace("\\", "/")).name
+    if existing_doc_id:
+        doc_id = existing_doc_id
+    else:
+        canonical_bytes = json.dumps(
+            [{"p": int(p.get("page_number") or 0), "t": str(p.get("text") or "")[:500]} for p in pages_list[:25]],
+            sort_keys=True,
+        ).encode("utf-8")
+        doc_id = build_safe_doc_id(clean_name, canonical_bytes, version="v4")
+
+        existing_doc = get_document(doc_id)
+        if existing_doc and existing_doc.get("status") == "ready" and existing_doc.get("chunk_count", 0) > 0:
+            return {
+                "status": "ready",
+                "doc_id": doc_id,
+                "filename": clean_name,
+                "doc_name": clean_name,
+                "page_count": existing_doc.get("page_count", 0),
+                "chunk_count": existing_doc.get("chunk_count", 0),
+                "sections": existing_doc.get("sections", [])[:12],
+                "suggested_questions": existing_doc.get("suggested_questions", []),
+                "elapsed_sec": round(time.perf_counter() - t0, 2),
+                "from_cache": True,
+            }
+
+    print(f"[INGEST STAGE 02] Filtering boilerplate & front-matter on {len(pages_list)} pre-extracted pages ({clean_name})...")
+    if step_cb:
+        step_cb(2, f"Filtering boilerplate & headers across {len(pages_list)} pages...")
+    parsed_pdf = build_sections_from_raw_pages(pages=pages_list, page_count=page_count or len(pages_list))
+    return _index_v4_sections(
+        doc_id=doc_id,
+        clean_name=clean_name,
+        sections=parsed_pdf["sections"],
+        page_count=parsed_pdf["page_count"],
+        ocr_pages=0,
+        uploaded_by=uploaded_by,
+        t0=t0,
+        batch_size=64,
+        step_cb=step_cb,
+        append_mode=bool(existing_doc_id),
+    )
 
 
 def _compute_doc_id(file_path: Path) -> str:

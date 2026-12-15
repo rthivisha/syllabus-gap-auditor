@@ -83,8 +83,17 @@ def run_full_benchmark(
                     }
                 )
 
-        # Stage 2: Cross-encoder reranking -> truncate to K
-        reranked = rerank_chunks(query_text, candidates, top_k=k) if candidates else []
+        # Stage 2: Cross-encoder reranking + parent-window deduplication -> truncate to K
+        raw_reranked = rerank_chunks(query_text, candidates, top_k=len(candidates)) if candidates else []
+        seen_parents: set[str] = set()
+        reranked: List[Dict[str, Any]] = []
+        for c in raw_reranked:
+            parent_sig = c.get("text", "")[:160].strip()
+            if parent_sig and parent_sig not in seen_parents:
+                seen_parents.add(parent_sig)
+                reranked.append(c)
+                if len(reranked) >= k:
+                    break
         accepted_pages = [c["page_number"] for c in reranked]
 
         if not case.get("expected_verified", True):

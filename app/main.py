@@ -12,7 +12,7 @@ from queue import Empty, Queue
 from pathlib import Path
 from typing import Any, Dict, Generator, List, Optional, Tuple
 
-from fastapi import BackgroundTasks, FastAPI, File, Form, HTTPException, UploadFile
+from fastapi import BackgroundTasks, Body, FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from langchain_core.messages import HumanMessage, SystemMessage
@@ -29,7 +29,11 @@ from app.ingestion.processor import (
     PDF_INDEX_VERSION,
     _compute_doc_id,
     build_safe_doc_id,
+    build_starter_prompts,
+    extract_clean_section_titles,
+    filter_substantive_chunks,
     ingest_pdf_document,
+    ingest_preextracted_pages,
 )
 from app.agents.nodes.scope_router import resolve_audit_scope
 from app.config import get_settings
@@ -485,14 +489,18 @@ def api_get_document_chunks(doc_id: str, limit: int = 10) -> List[Dict[str, Any]
     chunks = fetch_scoped_chunks_with_vectors(doc_id=doc_id, top_k=max(limit, 50))
     out: List[Dict[str, Any]] = []
     for ch in chunks[:limit]:
-        txt = str(ch.get("text") or "").strip()
+        child_txt = str(ch.get("child_text") or ch.get("text") or "").strip()
+        parent_txt = str(ch.get("parent_text") or ch.get("text") or "").strip()
         out.append(
             {
                 "id": ch.get("chunk_id", ""),
                 "page_number": ch.get("page_number", 1),
                 "section_title": ch.get("section_title", ""),
-                "chars": len(txt),
-                "text": txt,
+                "chars": len(child_txt),
+                "text": child_txt,
+                "child_text": child_txt,
+                "parent_text": parent_txt,
+                "parent_chars": len(parent_txt),
                 "has_tables": bool(ch.get("has_tables", False)),
                 "ocr_applied": bool(ch.get("ocr_applied", False)),
             }
@@ -628,12 +636,7 @@ async def api_upload_document_stream(
 
             child_chunks = build_hierarchical_chunks(doc_id=doc_id, sections=sections)
             # Drop image-only divider pages & header-only stubs (e.g., "DailyDoseofDS.com 210")
-            clean_chunks = [
-                c for c in child_chunks
-                if len(str(c.get("text") or c.get("parent_text") or "").strip()) >= 180
-            ]
-            if not clean_chunks:
-                clean_chunks = child_chunks
+            clean_chunks = filter_substantive_chunks(child_chunks)
 
             if not clean_chunks:
                 yield f"data: {json.dumps({'type': 'error', 'text': 'No substantive selectable text found in this PDF.'})}\n\n"
@@ -651,26 +654,8 @@ async def api_upload_document_stream(
 
             yield f"data: {json.dumps({'type': 'step', 'step': 5, 'text': f'Indexed {chunk_count} vectors into Pinecone...'})}\n\n"
 
-            BOILERPLATE = {"figures and tables", "table of contents", "contents", "overview", "dailydoseofds.com"}
-            section_titles = list(
-                dict.fromkeys(
-                    s["section_title"]
-                    for s in sections
-                    if s.get("section_title")
-                    and len(s["section_title"].strip()) >= 5
-                    and s["section_title"].strip().lower() not in BOILERPLATE
-                    and "dailydoseofds" not in s["section_title"].lower()
-                )
-            )
-            top_sec = section_titles[0] if section_titles else "the core chapters"
-            second_sec = section_titles[1] if len(section_titles) > 1 else "key architectures"
-
-            starter_prompts = [
-                f"Summarize the key topics covered in {filename}",
-                f"Explain '{top_sec}' from this PDF",
-                f"What are the key concepts in '{second_sec}'?",
-                "How does this Syllabus Gap Audit AI project work?",
-            ]
+            section_titles = extract_clean_section_titles(sections)
+            starter_prompts = build_starter_prompts(filename, section_titles)
 
             from app.services.db.crud import register_document
             register_document(
@@ -692,6 +677,192 @@ async def api_upload_document_stream(
                 "page_count": page_count,
                 "chunk_count": chunk_count,
                 "ocr_pages_processed": ocr_pages,
+                "sections": section_titles[:12],
+                "suggested_questions": starter_prompts,
+                "elapsed_sec": round(time.perf_counter() - t0, 2),
+            }
+            yield f"data: {json.dumps({'type': 'done', 'payload': payload})}\n\n"
+        except Exception as exc:
+            traceback.print_exc()
+            cleaned_err = sanitize_error_message(f"{type(exc).__name__}: {exc}")
+            yield f"data: {json.dumps({'type': 'error', 'text': cleaned_err})}\n\n"
+
+    return StreamingResponse(event_stream(), media_type="text/event-stream")
+
+
+class ExtractedPageItem(BaseModel):
+    page_number: int
+    text: str
+
+
+class ExtractedPagesIngestRequest(BaseModel):
+    doc_name: str
+    page_count: int = 0
+    pages: List[ExtractedPageItem]
+    user_id: str = "default_user"
+
+
+@app.post("/ingest/extracted-pages")
+async def api_ingest_extracted_pages(req: ExtractedPagesIngestRequest) -> Dict[str, Any]:
+    """Ingests pre-extracted PDF.js pages directly into Stages 02-05 (0 MB image upload)."""
+    if not req.pages:
+        raise HTTPException(status_code=400, detail="No extracted pages provided.")
+    pages_data = [{"page_number": p.page_number, "text": p.text} for p in req.pages]
+    try:
+        return await run_in_threadpool(
+            ingest_preextracted_pages,
+            doc_name=req.doc_name,
+            page_count=req.page_count or len(pages_data),
+            pages=pages_data,
+            uploaded_by=req.user_id,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception("Extracted pages ingestion failed for %s.", req.doc_name)
+        raise HTTPException(
+            status_code=500,
+            detail=sanitize_error_message(f"{type(exc).__name__}: {exc}"),
+        ) from exc
+
+
+@app.post("/ingest/client-pages")
+async def ingest_client_pages(payload: Dict[str, Any] = Body(...)) -> Dict[str, Any]:
+    """
+    Receives pre-extracted [{page_number, text}] JSON directly from the browser
+    (bypassing Streamlit's WebSocket binary upload bottleneck for 90MB+ PDFs).
+    """
+    doc_name = str(payload.get("doc_name") or "uploaded_document.pdf").strip()
+    pages = payload.get("pages") or []
+    page_count = int(payload.get("page_count") or len(pages) or 0)
+    uploaded_by = str(payload.get("uploaded_by") or "web_user").strip()
+
+    if not pages:
+        return {"status": "error", "detail": "No extractable text pages received."}
+
+    try:
+        return await run_in_threadpool(
+            ingest_preextracted_pages,
+            doc_name=doc_name,
+            page_count=page_count,
+            pages=pages,
+            uploaded_by=uploaded_by,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception("Direct client-pages ingestion failed for %s.", doc_name)
+        raise HTTPException(
+            status_code=500,
+            detail=sanitize_error_message(f"{type(exc).__name__}: {exc}"),
+        ) from exc
+
+
+@app.post("/ingest/extracted-pages/stream")
+async def api_ingest_extracted_pages_stream(
+    req: ExtractedPagesIngestRequest,
+) -> StreamingResponse:
+    """Streams Stages 02-05 on client-extracted PDF.js pages with 64-vector batched upsert."""
+
+    def event_stream() -> Generator[str, None, None]:
+        t0 = time.perf_counter()
+        try:
+            if not req.pages:
+                yield f"data: {json.dumps({'type': 'error', 'text': 'No extracted pages provided.'})}\n\n"
+                return
+
+            clean_name = Path(req.doc_name.replace("\\", "/")).name
+            pages_data = [{"page_number": p.page_number, "text": p.text} for p in req.pages]
+            canonical_bytes = json.dumps(
+                [{"p": p["page_number"], "t": p["text"][:500]} for p in pages_data[:25]],
+                sort_keys=True,
+            ).encode("utf-8")
+            doc_id = build_safe_doc_id(clean_name, canonical_bytes, version="v4")
+
+            from app.services.db.repository import get_document
+
+            existing_doc = get_document(doc_id)
+            if (
+                existing_doc
+                and existing_doc.get("status") == "ready"
+                and existing_doc.get("chunk_count", 0) > 0
+            ):
+                payload = {
+                    "status": "ready",
+                    "doc_id": doc_id,
+                    "filename": clean_name,
+                    "doc_name": clean_name,
+                    "page_count": existing_doc.get("page_count", 0),
+                    "chunk_count": existing_doc.get("chunk_count", 0),
+                    "sections": existing_doc.get("sections", [])[:12],
+                    "suggested_questions": existing_doc.get("suggested_questions", []),
+                    "elapsed_sec": round(time.perf_counter() - t0, 2),
+                    "from_cache": True,
+                }
+                yield f"data: {json.dumps({'type': 'done', 'payload': payload})}\n\n"
+                return
+
+            page_count = req.page_count or len(pages_data)
+            logger.info("[STAGE 02] Client-extracted pages received for %s (%d pages)", clean_name, page_count)
+            yield f"data: {json.dumps({'type': 'step', 'step': 2, 'text': f'Stage 02: Filtering boilerplate on {len(pages_data)} client-extracted pages...'})}\n\n"
+
+            from app.ingestion.loaders.pdf_loader import build_sections_from_raw_pages
+            from app.ingestion.chunking.splitter import build_hierarchical_chunks
+
+            parsed_pdf = build_sections_from_raw_pages(
+                pages=pages_data,
+                page_count=page_count,
+            )
+            sections = parsed_pdf["sections"]
+
+            logger.info("[STAGE 03] Building hierarchical chunks for %s", clean_name)
+            child_chunks = build_hierarchical_chunks(doc_id=doc_id, sections=sections)
+            clean_chunks = filter_substantive_chunks(child_chunks)
+            if not clean_chunks:
+                yield f"data: {json.dumps({'type': 'error', 'text': 'No substantive selectable text found in extracted pages.'})}\n\n"
+                return
+
+            yield f"data: {json.dumps({'type': 'step', 'step': 3, 'chunk_count': len(clean_chunks), 'text': f'Stage 03: Coalesced {len(clean_chunks)} adaptive chunks...'})}\n\n"
+
+            logger.info("[STAGE 04] Generating 768-d BGE embeddings (batch_size=64) for %s", clean_name)
+            yield f"data: {json.dumps({'type': 'step', 'step': 4, 'text': 'Stage 04: Generating 768-d BGE embeddings (batches of 64)...'})}\n\n"
+
+            from app.services.vector.pinecone_store import upsert_document_chunks
+
+            chunk_count = upsert_document_chunks(
+                doc_id=doc_id,
+                filename=clean_name,
+                chunks=clean_chunks,
+                batch_size=64,
+            )
+
+            logger.info("[STAGE 05] Indexed %d vectors into Pinecone for %s", chunk_count, clean_name)
+            yield f"data: {json.dumps({'type': 'step', 'step': 5, 'text': f'Stage 05: Indexed {chunk_count} vectors into Pinecone...'})}\n\n"
+
+            section_titles = extract_clean_section_titles(sections)
+            starter_prompts = build_starter_prompts(clean_name, section_titles)
+
+            from app.services.db.crud import register_document
+
+            register_document(
+                doc_id=doc_id,
+                filename=clean_name,
+                page_count=parsed_pdf["page_count"],
+                chunk_count=chunk_count,
+                section_titles=section_titles,
+                status="ready",
+                uploaded_by=req.user_id,
+                suggested_questions=starter_prompts,
+            )
+
+            payload = {
+                "status": "ready",
+                "doc_id": doc_id,
+                "filename": clean_name,
+                "doc_name": clean_name,
+                "page_count": parsed_pdf["page_count"],
+                "chunk_count": chunk_count,
+                "ocr_pages_processed": 0,
                 "sections": section_titles[:12],
                 "suggested_questions": starter_prompts,
                 "elapsed_sec": round(time.perf_counter() - t0, 2),
@@ -1285,6 +1456,8 @@ def _process_chat_turn(req: ChatTurnRequest) -> Dict[str, Any]:
             run_id=final_state.get("run_id"),
         )
 
+        audit_timings = final_state.get("step_timings", {}) or {}
+        eval_metrics = audit_timings.get("eval_metrics", {}) or {}
         return {
             "type": "audit_report",
             "message_id": msg_id,
@@ -1301,9 +1474,15 @@ def _process_chat_turn(req: ChatTurnRequest) -> Dict[str, Any]:
                 "retry_count": final_state.get("attempt", 0),
                 "evaluation_notes": final_state.get("evaluation_notes", ""),
                 "repair_notes": final_state.get("repair_notes", ""),
-                "step_timings": final_state.get("step_timings", {}),
+                "step_timings": audit_timings,
                 "latency_ms": elapsed_ms,
-                
+                "context_precision_at_3": eval_metrics.get("context_precision_at_3", 0.0),
+                "reciprocal_rank": eval_metrics.get("reciprocal_rank", 0.0),
+                "grounding_rate": eval_metrics.get("grounding_rate", 0.0),
+                "verified_count": eval_metrics.get("verified_count", 0),
+                "total_segments": eval_metrics.get("total_segments", 0),
+                "retrieval_rows": eval_metrics.get("retrieval_rows", []),
+                "latency_breakdown": eval_metrics.get("latency_breakdown", {}),
             },
             "awaiting_scope": False,
             "_llm_used": final_state.get("final_status") != "blocked",
@@ -1344,11 +1523,22 @@ def _process_chat_turn(req: ChatTurnRequest) -> Dict[str, Any]:
         user_id=req.user_id,
         citations=citations,
     )
+    guide_timings = guide_state.get("step_timings", {}) or {}
+    guide_eval = guide_timings.get("eval_metrics", {}) or {}
     return {
         "type": "pdf_qa" if guide_state.get("route_taken") == "pdf_qa" else "chat",
         "message_id": msg_id,
         "reply": reply_text,
         "citations": citations,
+        "trace": {
+            "step_timings": guide_timings,
+            "context_precision_at_3": guide_eval.get("context_precision_at_3", 0.0),
+            "reciprocal_rank": guide_eval.get("reciprocal_rank", 0.0),
+            "grounding_rate": guide_eval.get("grounding_rate", 0.0),
+            "verified_count": guide_eval.get("verified_count", 0),
+            "total_segments": guide_eval.get("total_segments", 0),
+            "retrieval_rows": guide_eval.get("retrieval_rows", []),
+        },
         "awaiting_scope": False,
         "_llm_used": bool(guide_state.get("llm_used", True)),
         "_route_taken": guide_state.get("route_taken", "project_guide"),

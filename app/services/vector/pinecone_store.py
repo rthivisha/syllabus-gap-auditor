@@ -1,3 +1,4 @@
+import gc
 import json
 import os
 import time
@@ -21,11 +22,13 @@ def upsert_document_chunks(
     doc_id: str,
     filename: str,
     chunks: List[Dict[str, Any]],
+    batch_size: int = 64,
     max_batch_bytes: int = 1_400_000,  # Stay safely under Pinecone's 2MB hard limit
     max_batch_vectors: int = 50,
     progress_cb: Optional[Callable[[str], None]] = None,
+    id_offset: int = 0,
 ) -> int:
-    """Embeds chunks in parallel 96-text batches and upserts in <1.4MB byte-bounded batches."""
+    """Embeds and upserts chunks in bounded 64-vector batches with gc.collect() to prevent OOM."""
     if not chunks:
         return 0
 
@@ -37,58 +40,69 @@ def upsert_document_chunks(
     if not valid_pairs:
         return 0
 
-    clean_chunks, clean_texts = zip(*valid_pairs)
-
-    # 1. Parallel 96-batch hosted embedding via Pinecone Inference API (no torch)
-    vectors = embed_texts(list(clean_texts), is_query=False, batch_size=96)
-
-    # 2. Build Pinecone records & pack into byte-safe (<1.4MB) batches
-    upsert_batches: List[List[Dict[str, Any]]] = []
-    current_batch: List[Dict[str, Any]] = []
-    current_bytes = 0
+    index = get_pinecone_index()
+    step_size = max(1, min(batch_size, 64))
     total_records = 0
 
-    for idx, (chunk, text, vec) in enumerate(zip(clean_chunks, clean_texts, vectors)):
-        record = {
-            "id": f"{doc_id}_p{chunk.get('page_number', idx + 1)}_{idx}",
-            "values": vec,
-            "metadata": {
-                "doc_id": doc_id,
-                "doc_name": filename,
-                "filename": filename,
-                "section_title": str(chunk.get("section_title") or "Overview")[:120],
-                "chapter": str(chunk.get("chapter") or chunk.get("section_title") or "Overview")[:120],
-                "page_number": int(chunk.get("page_number") or (idx + 1)),
-                "text": text[:2800],
-                "parent_text": str(chunk.get("parent_text") or text)[:2800],
-                "has_tables": bool(chunk.get("has_tables", False)),
-                "ocr_applied": bool(chunk.get("ocr_applied", False)),
-            },
-        }
-        rec_bytes = len(json.dumps(record).encode("utf-8"))
+    for start in range(0, len(valid_pairs), step_size):
+        slice_pairs = valid_pairs[start : start + step_size]
+        slice_chunks, slice_texts = zip(*slice_pairs)
 
-        if current_batch and (
-            current_bytes + rec_bytes > max_batch_bytes
-            or len(current_batch) >= max_batch_vectors
-        ):
+        # 1. Hosted embedding via Pinecone Inference API (64 vectors max per batch)
+        vectors = embed_texts(list(slice_texts), is_query=False, batch_size=step_size)
+
+        # 2. Pack into byte-safe (<1.4MB) & vector-bounded Pinecone upsert batches
+        upsert_batches: List[List[Dict[str, Any]]] = []
+        current_batch: List[Dict[str, Any]] = []
+        current_bytes = 0
+
+        for offset, (chunk, text, vec) in enumerate(zip(slice_chunks, slice_texts, vectors)):
+            idx = id_offset + start + offset
+            record = {
+                "id": f"{doc_id}_p{chunk.get('page_number', idx + 1)}_{idx}",
+                "values": vec,
+                "metadata": {
+                    "doc_id": doc_id,
+                    "doc_name": filename,
+                    "filename": filename,
+                    "section_title": str(chunk.get("section_title") or "Overview")[:120],
+                    "chapter": str(chunk.get("chapter") or chunk.get("section_title") or "Overview")[:120],
+                    "page_number": int(chunk.get("page_number") or (idx + 1)),
+                    "text": text[:2800],
+                    "parent_text": str(chunk.get("parent_text") or text)[:2800],
+                    "has_tables": bool(chunk.get("has_tables", False)),
+                    "ocr_applied": bool(chunk.get("ocr_applied", False)),
+                },
+            }
+            rec_bytes = len(json.dumps(record).encode("utf-8"))
+
+            if current_batch and (
+                current_bytes + rec_bytes > max_batch_bytes
+                or len(current_batch) >= max_batch_vectors
+            ):
+                upsert_batches.append(current_batch)
+                current_batch = []
+                current_bytes = 0
+
+            current_batch.append(record)
+            current_bytes += rec_bytes
+            total_records += 1
+
+        if current_batch:
             upsert_batches.append(current_batch)
-            current_batch = []
-            current_bytes = 0
 
-        current_batch.append(record)
-        current_bytes += rec_bytes
-        total_records += 1
+        # 3. Upsert byte-safe sub-batches for this 64-chunk slice
+        if len(upsert_batches) == 1:
+            index.upsert(vectors=upsert_batches[0])
+        else:
+            with ThreadPoolExecutor(max_workers=min(5, len(upsert_batches))) as pool:
+                list(pool.map(lambda b: index.upsert(vectors=b), upsert_batches))
 
-    if current_batch:
-        upsert_batches.append(current_batch)
+        if progress_cb is not None:
+            progress_cb(f"Indexed {total_records} / {len(valid_pairs)} vectors...")
 
-    # 3. Parallel Pinecone upsert across byte-safe batches
-    index = get_pinecone_index()
-    if len(upsert_batches) == 1:
-        index.upsert(vectors=upsert_batches[0])
-    else:
-        with ThreadPoolExecutor(max_workers=min(5, len(upsert_batches))) as pool:
-            list(pool.map(lambda b: index.upsert(vectors=b), upsert_batches))
+        del slice_chunks, slice_texts, vectors, upsert_batches
+        gc.collect()
 
     return total_records
 
@@ -159,6 +173,8 @@ def fetch_scoped_chunks_with_vectors(
                 "text": md.get("parent_text")
                 or md.get("child_text")
                 or md.get("text", ""),
+                "child_text": md.get("text") or md.get("child_text", ""),
+                "parent_text": md.get("parent_text", ""),
                 "score": round(float(score or 0.0), 4),
                 "values": values,
                 "has_tables": bool(md.get("has_tables", False)),

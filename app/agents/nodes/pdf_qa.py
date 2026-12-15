@@ -1,3 +1,4 @@
+import time
 from typing import Any, Dict, List
 from langchain_core.messages import HumanMessage, SystemMessage
 from app.agents.state import AuditGraphState
@@ -32,6 +33,7 @@ def _is_overview_query(query: str) -> bool:
 
 def pdf_qa_node(state: AuditGraphState) -> Dict[str, Any]:
     """Grounded PDF Q&A: asymmetric BGE query embedding, TOC filtering, full parent context, and section outline."""
+    t0 = time.perf_counter()
     session_id = state.get("session_id", "")
     doc_id = state.get("doc_id", "")
     doc_name = state.get("doc_name") or "Active PDF"
@@ -136,6 +138,19 @@ def pdf_qa_node(state: AuditGraphState) -> Dict[str, Any]:
         }
 
     selected_chunks = chunks[:6] if is_overview else chunks[:5]
+    top3_qa = selected_chunks[:3]
+    qa_rel = sum(1 for c in top3_qa if float(c.get("bi_encoder_score", 0.0)) >= 0.35)
+    qa_first_rank = next((idx for idx, c in enumerate(top3_qa, 1) if float(c.get("bi_encoder_score", 0.0)) >= 0.35), 0)
+    qa_rows = [
+        {
+            "segment": f"[Q&A] {c['section_title']}",
+            "page": c["page_number"],
+            "dense_score": float(c.get("bi_encoder_score", 0.0)),
+            "rerank_score": 0.0,
+            "accepted": float(c.get("bi_encoder_score", 0.0)) >= 0.35,
+        }
+        for c in top3_qa
+    ]
     # Pass up to 1,400 chars per chunk (instead of 280) so full paragraphs, tables, and OCR blocks are readable
     context_block = "\n\n".join(
         f"[Page {c['page_number']} | {c['section_title']}]\n{c['text'][:1400]}"
@@ -183,4 +198,15 @@ def pdf_qa_node(state: AuditGraphState) -> Dict[str, Any]:
         "retrieved_evidence": selected_chunks[:3],
         "cited_chunks": selected_chunks[:3],
         "route_taken": "pdf_qa",
+        "step_timings": {
+            "pdf_qa_sec": round(time.perf_counter() - t0, 2),
+            "eval_metrics": {
+                "context_precision_at_3": round(qa_rel / 3.0, 4),
+                "reciprocal_rank": round(1.0 / qa_first_rank, 4) if qa_first_rank else 0.0,
+                "grounding_rate": 1.0 if qa_rel > 0 else 0.0,
+                "verified_count": qa_rel,
+                "total_segments": len(top3_qa),
+                "retrieval_rows": qa_rows,
+            },
+        },
     }

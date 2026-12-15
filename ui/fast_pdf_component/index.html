@@ -1,0 +1,129 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></script>
+</head>
+<body style="margin:0; font-family: Inter, system-ui, sans-serif; background: transparent; color: #e2e8f0;">
+  <div style="background:#0f172a; border:1px solid #1e293b; border-radius:12px; padding:14px 16px;
+              display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:12px;">
+    <div>
+      <div style="font-weight:600; font-size:14px; color:#f8fafc;">
+        📄 Upload Reference PDF (Browser-Accelerated · Supports 100MB+)
+      </div>
+      <div id="status" style="font-size:12px; color:#94a3b8; margin-top:4px;">
+        Extracts page text in a background worker in ~2s before sending to Pinecone.
+      </div>
+    </div>
+    <label style="background:#2563eb; color:#fff; padding:9px 16px; border-radius:8px;
+                  font-size:13px; font-weight:600; cursor:pointer; white-space:nowrap;">
+      Choose PDF
+      <input id="pdf-input" type="file" accept="application/pdf" style="display:none;" />
+    </label>
+  </div>
+
+  <script>
+    function sendToStreamlit(type, data) {
+      window.parent.postMessage(Object.assign({ isStreamlitMessage: true, type }, data), "*");
+    }
+
+    function updateHeight() {
+      sendToStreamlit("streamlit:setFrameHeight", { height: document.body.scrollHeight + 8 });
+    }
+
+    window.addEventListener("message", (event) => {
+      if (event.data && event.data.type === "streamlit:render") {
+        updateHeight();
+      }
+    });
+    sendToStreamlit("streamlit:componentReady", { apiVersion: 1 });
+    setTimeout(updateHeight, 60);
+
+    // Load PDF.js worker as a same-origin Blob URL so it runs off the main thread without CORS errors
+    let useInlineFallback = false;
+    async function initWorker() {
+      try {
+        const res = await fetch("https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js");
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const blob = new Blob([await res.text()], { type: "application/javascript" });
+        pdfjsLib.GlobalWorkerOptions.workerSrc = URL.createObjectURL(blob);
+      } catch (err) {
+        console.warn("Blob worker fetch failed, falling back to inline worker:", err);
+        useInlineFallback = true;
+      }
+    }
+    const workerReady = initWorker();
+
+    const statusEl = document.getElementById("status");
+    document.getElementById("pdf-input").addEventListener("change", async (e) => {
+      const file = e.target.files[0];
+      if (!file) return;
+
+      const t0 = performance.now();
+      statusEl.style.color = "#38bdf8";
+      statusEl.textContent = `Parsing ${file.name} (${(file.size / 1048576).toFixed(1)} MB) in background worker...`;
+      updateHeight();
+
+      try {
+        await workerReady;
+        const buf = await file.arrayBuffer();
+        const docOpts = useInlineFallback ? { data: buf, disableWorker: true } : { data: buf };
+        const pdf = await pdfjsLib.getDocument(docOpts).promise;
+        const total = pdf.numPages;
+        const pages = [];
+
+        for (let p = 1; p <= total; p++) {
+          const page = await pdf.getPage(p);
+          const tc = await page.getTextContent();
+          const txt = tc.items
+            .map((i) => i.str + (i.hasEOL ? "\n" : " "))
+            .join("")
+            .replace(/ +\n/g, "\n")
+            .trim();
+          if (txt) pages.push({ page_number: p, text: txt });
+          if (p % 40 === 0 || p === total) {
+            statusEl.textContent = `Extracted ${p} / ${total} pages...`;
+          }
+        }
+
+        const rawJson = JSON.stringify({ doc_name: file.name, page_count: total, pages });
+        if (typeof CompressionStream !== "undefined") {
+          const gzStream = new Blob([rawJson]).stream().pipeThrough(new CompressionStream("gzip"));
+          const compressedBuf = await new Response(gzStream).arrayBuffer();
+          const bytes = new Uint8Array(compressedBuf);
+          let binary = "";
+          for (let i = 0; i < bytes.length; i += 8192) {
+            binary += String.fromCharCode.apply(null, bytes.subarray(i, i + 8192));
+          }
+          const gzB64 = btoa(binary);
+
+          const sec = ((performance.now() - t0) / 1000).toFixed(1);
+          statusEl.style.color = "#4ade80";
+          statusEl.textContent = `✅ Extracted ${total} pages in ${sec}s (${(gzB64.length / 1024).toFixed(0)} KB). Opening chat...`;
+          updateHeight();
+
+          sendToStreamlit("streamlit:setComponentValue", {
+            dataType: "json",
+            value: { doc_name: file.name, page_count: total, gz_b64: gzB64 }
+          });
+        } else {
+          const sec = ((performance.now() - t0) / 1000).toFixed(1);
+          const payloadMB = (rawJson.length / 1048576).toFixed(2);
+          statusEl.style.color = "#4ade80";
+          statusEl.textContent = `✅ Extracted ${total} pages in ${sec}s (${payloadMB} MB). Opening chat...`;
+          updateHeight();
+
+          sendToStreamlit("streamlit:setComponentValue", {
+            dataType: "json",
+            value: { doc_name: file.name, page_count: total, pages }
+          });
+        }
+      } catch (err) {
+        statusEl.style.color = "#f87171";
+        statusEl.textContent = `❌ Extraction failed: ${err.message}`;
+        updateHeight();
+      }
+    });
+  </script>
+</body>
+</html>
