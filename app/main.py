@@ -503,6 +503,8 @@ def api_get_document_chunks(doc_id: str, limit: int = 10) -> List[Dict[str, Any]
                 "parent_chars": len(parent_txt),
                 "has_tables": bool(ch.get("has_tables", False)),
                 "ocr_applied": bool(ch.get("ocr_applied", False)),
+                "modality": ch.get("modality", ""),
+                "figure_kind": ch.get("figure_kind", ""),
             }
         )
     return out

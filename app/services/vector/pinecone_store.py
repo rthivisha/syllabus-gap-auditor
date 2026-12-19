@@ -170,6 +170,8 @@ def fetch_scoped_chunks_with_vectors(
                 "section_title": md.get("section_title", ""),
                 "chapter": md.get("chapter", ""),
                 "page_number": int(md.get("page_number") or 1),
+                "modality": md.get("modality", ""),
+                "figure_kind": md.get("figure_kind", ""),
                 "text": md.get("parent_text")
                 or md.get("child_text")
                 or md.get("text", ""),

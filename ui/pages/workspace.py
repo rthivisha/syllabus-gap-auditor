@@ -53,7 +53,11 @@ def _render_sources_and_eval_link(
         for s_idx, src in enumerate(sources[:3]):
             with s_cols[s_idx]:
                 with st.container(border=True):
-                    st.markdown(f"**Page {src.get('page_number', '?')}** · *{src.get('section_title', '')[:42]}*")
+                    if src.get("modality") == "diagram_vision":
+                        badge = f"🖼️ [Diagram · Page {src.get('page_number', '?')}]"
+                    else:
+                        badge = f"**Page {src.get('page_number', '?')}**"
+                    st.markdown(f"{badge} · *{src.get('section_title', '')[:42]}*")
                     quote = (
                         src.get("text")
                         or src.get("evidence_quote")
@@ -206,6 +210,8 @@ def _ingest_preextracted_inprocess(
 
     first_batch = pages[:25]
     remaining_pages = pages[25:]
+    diagram_pages = payload.get("diagram_pages") or []
+    user_gemini_key = st.session_state.get("byok_gemini_key") or None
 
     with st.status(f"Opening {doc_name} ({total_pages} pages)...", expanded=True) as status:
         def _on_step(step_num: int, msg: str) -> None:
@@ -235,22 +241,35 @@ def _ingest_preextracted_inprocess(
         )
         doc_id = res["doc_id"]
 
-        if remaining_pages and not res.get("from_cache"):
+        if (remaining_pages or diagram_pages) and not res.get("from_cache"):
             def _bg_index() -> None:
                 try:
-                    ingest_preextracted_pages(
-                        doc_name=doc_name,
-                        page_count=total_pages,
-                        pages=remaining_pages,
-                        uploaded_by=uploaded_by,
-                        existing_doc_id=doc_id,
-                    )
+                    if remaining_pages:
+                        ingest_preextracted_pages(
+                            doc_name=doc_name,
+                            page_count=total_pages,
+                            pages=remaining_pages,
+                            uploaded_by=uploaded_by,
+                            existing_doc_id=doc_id,
+                        )
+                    if diagram_pages:
+                        from app.ingestion.vision_enricher import index_diagram_pages
+
+                        index_diagram_pages(
+                            doc_id=doc_id,
+                            doc_name=doc_name,
+                            diagram_pages=diagram_pages,
+                            user_gemini_key=user_gemini_key,
+                        )
                 except Exception as bg_err:
                     print(f"[BG INGEST WARN] {bg_err}")
 
             threading.Thread(target=_bg_index, daemon=True).start()
             status.update(
-                label=f"Chat ready! Indexed initial 25 pages; remaining {len(remaining_pages)} pages indexing in background...",
+                label=(
+                    f"Chat ready! Indexed initial 25 pages; remaining {len(remaining_pages)} pages "
+                    f"& {len(diagram_pages)} diagram pages indexing in background..."
+                ),
                 state="complete",
             )
         else:
@@ -354,18 +373,25 @@ with st.sidebar:
 
             for ch in inspected_map.get(active_id, []):
                 flags = []
+                if ch.get("modality") == "diagram_vision":
+                    flags.append("🖼️ [Diagram]")
+                elif ch.get("ocr_applied"):
+                    flags.append("🖼️ [OCR]")
                 if ch.get("has_tables"):
                     flags.append("📊 [Table]")
-                if ch.get("ocr_applied"):
-                    flags.append("🖼️ [OCR]")
                 flag_str = f" · {' '.join(flags)}" if flags else ""
                 child_preview = str(ch.get("text") or ch.get("child_text") or "").strip()
                 parent_chars = ch.get("parent_chars")
                 if parent_chars is None:
                     parent_chars = len(str(ch.get("parent_text") or ""))
-                st.caption(
-                    f"`Page {ch.get('page_number', '?')}` · `{ch.get('id', '')}` · **{ch.get('chars', len(child_preview))} chars**{flag_str}"
-                )
+                if ch.get("modality") == "diagram_vision":
+                    st.caption(
+                        f"🖼️ [Diagram · Page {ch.get('page_number', '?')}] · `{ch.get('id', '')}` · **{ch.get('chars', len(child_preview))} chars**{flag_str}"
+                    )
+                else:
+                    st.caption(
+                        f"`Page {ch.get('page_number', '?')}` · `{ch.get('id', '')}` · **{ch.get('chars', len(child_preview))} chars**{flag_str}"
+                    )
                 with st.container(border=True):
                     st.markdown(child_preview[:450])
                     st.caption(f"Child snippet · Parent context: {parent_chars} chars")

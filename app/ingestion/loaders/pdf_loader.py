@@ -122,21 +122,30 @@ def _build_toc_page_map(doc: fitz.Document) -> Dict[int, str]:
     return page_map
 
 
-def load_pdf_sections(pdf_path: Path, max_ocr_pages: int = 25) -> Dict[str, Any]:
+def load_pdf_sections(
+    pdf_path: Path,
+    max_ocr_pages: int = 25,
+    max_vision_pages: int = 12,
+) -> Dict[str, Any]:
     """
-    3-Tier Deterministic PDF Extraction:
+    4-Tier Deterministic + Selective Vision PDF Extraction:
     1. Fast PyMuPDF native text + recurring boilerplate stripping.
     2. Deterministic Markdown table extraction via page.find_tables().
     3. Parallel Tesseract OCR strictly on image-only / low-text pages (<180 chars).
+    4. Selective Gemini Vision diagram enrichment on figure/chart/flowchart pages.
     """
+    from app.ingestion.vision_enricher import enrich_diagram_pages, resolve_gemini_vision_key
+
     doc = fitz.open(str(pdf_path))
     page_count = len(doc)
+    has_vision_key = bool(resolve_gemini_vision_key())
 
     raw_texts = [doc[i].get_text("text") or "" for i in range(page_count)]
     boilerplate_lines = _detect_recurring_boilerplate(raw_texts)
 
     page_records: List[Dict[str, Any]] = []
-    ocr_candidates: List[Tuple[int, bytes]] = []
+    ocr_candidates: List[Tuple[Dict[str, Any], bytes]] = []
+    vision_candidates: List[Tuple[Dict[str, Any], bytes]] = []
 
     for idx in range(page_count):
         page = doc[idx]
@@ -176,14 +185,24 @@ def load_pdf_sections(pdf_path: Path, max_ocr_pages: int = 25) -> Dict[str, Any]
         }
         page_records.append(rec)
 
+        num_images = len(page.get_images(full=False))
         # Queue for selective parallel OCR only if page has images and minimal native text
         if (
             len(combined) < 180
-            and len(page.get_images(full=False)) > 0
+            and num_images > 0
             and len(ocr_candidates) < max_ocr_pages
         ):
             pix = page.get_pixmap(dpi=150, colorspace=fitz.csGRAY, alpha=False)
             ocr_candidates.append((rec, pix.tobytes("png")))
+
+        # Queue selective Gemini vision description for figure/chart/diagram pages (if key configured)
+        if (
+            has_vision_key
+            and len(vision_candidates) < max_vision_pages
+            and (num_images > 0 or len(page.get_drawings()) >= 25)
+        ):
+            v_pix = page.get_pixmap(dpi=120, alpha=False)
+            vision_candidates.append((rec, v_pix.tobytes("jpeg", jpg_quality=80)))
 
     toc_page_map = _build_toc_page_map(doc)
     doc.close()
@@ -206,12 +225,15 @@ def load_pdf_sections(pdf_path: Path, max_ocr_pages: int = 25) -> Dict[str, Any]
                     )
                     rec["ocr_applied"] = True
 
+    vision_enriched_pages = enrich_diagram_pages(vision_candidates)
+
     # Group pages into structured sections for build_hierarchical_chunks()
     sections = build_sections_from_page_records(page_records, toc_page_map=toc_page_map)
 
     return {
         "page_count": page_count,
         "ocr_pages_processed": len(ocr_candidates),
+        "vision_pages_enriched": vision_enriched_pages,
         "sections": sections,
     }
 

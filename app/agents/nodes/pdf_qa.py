@@ -123,6 +123,7 @@ def pdf_qa_node(state: AuditGraphState) -> Dict[str, Any]:
                 "chunk_id": m.get("id") if isinstance(m, dict) else getattr(m, "id", ""),
                 "page_number": meta.get("page_number", 1),
                 "section_title": sec_title,
+                "modality": str(meta.get("modality") or ""),
                 "text": full_text,
                 "bi_encoder_score": round(
                     float(m.get("score") if isinstance(m, dict) else getattr(m, "score", 0.0) or 0.0),

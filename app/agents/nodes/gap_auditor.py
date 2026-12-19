@@ -173,6 +173,7 @@ def _retrieve_pdf_evidence_for_segment(
                 "dense_score": dense_score,
                 "page_number": int(meta.get("page_number", 1) or 1),
                 "section_title": str(meta.get("section_title") or "Reference Section").strip(),
+                "modality": str(meta.get("modality") or ""),
                 "text": str(meta.get("parent_text") or meta.get("text") or "").strip(),
                 "quote": str(meta.get("text") or meta.get("parent_text") or "").strip()[:240],
             }
@@ -242,6 +243,7 @@ def _retrieve_pdf_evidence_for_segment(
         "rerank_score": round(float(top.get("rerank_score", 0.0)), 4),
         "page_number": top["page_number"],
         "section_title": top["section_title"],
+        "modality": top.get("modality", ""),
         "text": "\n---\n".join(combined_excerpts),
         "quote": top["quote"],
         "top3": top3_meta,
@@ -435,6 +437,7 @@ def gap_auditor_node(state: AuditGraphState) -> Dict[str, Any]:
                     "doc_name": doc_name,
                     "page_number": evidence["page_number"],
                     "section_title": evidence["section_title"],
+                    "modality": evidence.get("modality", ""),
                     "text": evidence["text"][:600],
                     "snippet": evidence["text"][:600],
                     "score": evidence["score"],
