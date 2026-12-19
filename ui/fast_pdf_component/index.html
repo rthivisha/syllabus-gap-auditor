@@ -9,10 +9,10 @@
               display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:12px;">
     <div>
       <div style="font-weight:600; font-size:14px; color:#f8fafc;">
-        📄 Upload Reference PDF (Browser-Accelerated · Text + Diagram Vision)
+        📄 Upload Reference PDF (Browser-Accelerated · Supports 100MB+)
       </div>
       <div id="status" style="font-size:12px; color:#94a3b8; margin-top:4px;">
-        Extracts page text &amp; detects key diagram pages in a background worker before indexing to Pinecone.
+        Extracts page text in a background worker in ~2s before sending to Pinecone.
       </div>
     </div>
     <label style="background:#2563eb; color:#fff; padding:9px 16px; border-radius:8px;
@@ -23,10 +23,6 @@
   </div>
 
   <script>
-    const MAX_DIAGRAM_PAGES = 15;   // Cap vision calls per PDF to keep free-tier & upload fast
-    const MAX_RENDER_WIDTH = 1024;  // Compact JPEG (~40-80 KB per diagram page)
-    const JPEG_QUALITY = 0.72;
-
     function sendToStreamlit(type, data) {
       window.parent.postMessage(Object.assign({ isStreamlitMessage: true, type }, data), "*");
     }
@@ -58,44 +54,6 @@
     }
     const workerReady = initWorker();
 
-    // Fast heuristic: detect whether a page contains embedded images / likely figures
-    async function pageHasLikelyDiagram(page) {
-      try {
-        const ops = await page.getOperatorList();
-        const OPS = pdfjsLib.OPS;
-        let imageOpCount = 0;
-        for (let i = 0; i < ops.fnArray.length; i++) {
-          const fn = ops.fnArray[i];
-          if (
-            fn === OPS.paintImageXObject ||
-            fn === OPS.paintInlineImageXObject ||
-            fn === OPS.paintImageMaskXObject
-          ) {
-            imageOpCount++;
-          }
-        }
-        return imageOpCount > 0;
-      } catch (err) {
-        return false;
-      }
-    }
-
-    // Render a flagged page to a compact base64 JPEG (no data URL prefix)
-    async function renderPageToJpegB64(page) {
-      const baseVp = page.getViewport({ scale: 1.0 });
-      const scale = Math.min(1.5, MAX_RENDER_WIDTH / Math.max(baseVp.width, 1));
-      const vp = page.getViewport({ scale });
-
-      const canvas = document.createElement("canvas");
-      canvas.width = Math.round(vp.width);
-      canvas.height = Math.round(vp.height);
-      const ctx = canvas.getContext("2d");
-
-      await page.render({ canvasContext: ctx, viewport: vp }).promise;
-      const dataUrl = canvas.toDataURL("image/jpeg", JPEG_QUALITY);
-      return dataUrl.split(",")[1];
-    }
-
     const statusEl = document.getElementById("status");
     document.getElementById("pdf-input").addEventListener("change", async (e) => {
       const file = e.target.files[0];
@@ -113,7 +71,6 @@
         const pdf = await pdfjsLib.getDocument(docOpts).promise;
         const total = pdf.numPages;
         const pages = [];
-        const diagramPages = [];
 
         for (let p = 1; p <= total; p++) {
           const page = await pdf.getPage(p);
@@ -125,26 +82,12 @@
             .trim();
           if (txt) pages.push({ page_number: p, text: txt });
 
-          // Selective Vision Filter: render only pages that contain embedded images
-          if (diagramPages.length < MAX_DIAGRAM_PAGES) {
-            const hasDiagram = await pageHasLikelyDiagram(page);
-            if (hasDiagram) {
-              const b64 = await renderPageToJpegB64(page);
-              diagramPages.push({ page_number: p, b64_jpeg: b64 });
-            }
-          }
-
-          if (p % 25 === 0 || p === total) {
-            statusEl.textContent = `Extracted ${p} / ${total} pages (${diagramPages.length} diagram pages queued)...`;
+          if (p % 40 === 0 || p === total) {
+            statusEl.textContent = `Extracted ${p} / ${total} pages...`;
           }
         }
 
-        const rawJson = JSON.stringify({
-          doc_name: file.name,
-          page_count: total,
-          pages,
-          diagram_pages: diagramPages,
-        });
+        const rawJson = JSON.stringify({ doc_name: file.name, page_count: total, pages });
 
         if (typeof CompressionStream !== "undefined") {
           const gzStream = new Blob([rawJson]).stream().pipeThrough(new CompressionStream("gzip"));
@@ -158,8 +101,7 @@
 
           const sec = ((performance.now() - t0) / 1000).toFixed(1);
           statusEl.style.color = "#4ade80";
-          statusEl.textContent =
-            `✅ Extracted ${total} pages + ${diagramPages.length} diagrams in ${sec}s (${(gzB64.length / 1024).toFixed(0)} KB). Opening chat...`;
+          statusEl.textContent = `✅ Extracted ${total} pages in ${sec}s (${(gzB64.length / 1024).toFixed(0)} KB). Opening chat...`;
           updateHeight();
 
           sendToStreamlit("streamlit:setComponentValue", {
@@ -170,13 +112,12 @@
           const sec = ((performance.now() - t0) / 1000).toFixed(1);
           const payloadMB = (rawJson.length / 1048576).toFixed(2);
           statusEl.style.color = "#4ade80";
-          statusEl.textContent =
-            `✅ Extracted ${total} pages + ${diagramPages.length} diagrams in ${sec}s (${payloadMB} MB). Opening chat...`;
+          statusEl.textContent = `✅ Extracted ${total} pages in ${sec}s (${payloadMB} MB). Opening chat...`;
           updateHeight();
 
           sendToStreamlit("streamlit:setComponentValue", {
             dataType: "json",
-            value: { doc_name: file.name, page_count: total, pages, diagram_pages: diagramPages }
+            value: { doc_name: file.name, page_count: total, pages }
           });
         }
       } catch (err) {

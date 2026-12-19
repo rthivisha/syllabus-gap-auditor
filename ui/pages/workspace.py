@@ -42,6 +42,17 @@ def _reset_to_initial_landing() -> None:
     st.session_state["last_ingested_sig"] = None
 
 
+def _render_source_mode_badge(source_mode: str, top_score: float = 0.0) -> None:
+    """Shows whether a Q&A reply came strictly from the PDF or fell back to general LLM knowledge."""
+    doc_label = st.session_state.get("selected_doc_name") or "Active PDF"
+    if source_mode == "pdf_rag":
+        st.success(f"📄 Grounded in **{doc_label}** (top score: `{top_score:.2f}`)")
+    elif source_mode == "llm_fallback":
+        st.warning(
+            f"⚠️ Not found in **{doc_label}** — generated from general LLM knowledge (top score: `{top_score:.2f}`)"
+        )
+
+
 def _render_sources_and_eval_link(
     sources: list,
     eval_turn_id: Optional[int] = None,
@@ -265,11 +276,9 @@ def _ingest_preextracted_inprocess(
                     print(f"[BG INGEST WARN] {bg_err}")
 
             threading.Thread(target=_bg_index, daemon=True).start()
+            diag_suffix = f" & {len(diagram_pages)} diagram pages" if diagram_pages else ""
             status.update(
-                label=(
-                    f"Chat ready! Indexed initial 25 pages; remaining {len(remaining_pages)} pages "
-                    f"& {len(diagram_pages)} diagram pages indexing in background..."
-                ),
+                label=f"Chat ready! Indexed initial 25 pages; remaining {len(remaining_pages)} pages{diag_suffix} indexing in background...",
                 state="complete",
             )
         else:
@@ -529,6 +538,7 @@ else:
     for msg in st.session_state.messages:
         with st.chat_message(msg["role"]):
             st.markdown(msg["content"])
+            _render_source_mode_badge(msg.get("source_mode", ""), float(msg.get("top_score", 0.0) or 0.0))
             missed = msg.get("missed_topics") or msg.get("gap_topics") or []
             if missed and isinstance(missed, list) and len(missed) > 0:
                 with st.expander(f"⚠️ Uncovered Syllabus Gaps ({len(missed)})", expanded=True):
@@ -705,8 +715,12 @@ if active_prompt:
                 st.session_state["eval_history"].append(turn_eval_record)
                 st.session_state["selected_eval_turn"] = turn_id
 
-                # 1. Final Answer
+                # 1. Final Answer + Source Badge
                 st.markdown(final_answer)
+                _render_source_mode_badge(
+                    trace_data.get("source_mode", ""),
+                    float(trace_data.get("top_score", 0.0) or 0.0),
+                )
 
                 # 2. Missed Topics Table / Expander
                 if final_missed_topics and isinstance(final_missed_topics, list) and len(final_missed_topics) > 0:
@@ -731,6 +745,8 @@ if active_prompt:
                         "sources": final_sources,
                         "missed_topics": final_missed_topics,
                         "eval_turn_id": turn_id,
+                        "source_mode": trace_data.get("source_mode", ""),
+                        "top_score": float(trace_data.get("top_score", 0.0) or 0.0),
                     }
                 )
                 st.session_state.awaiting_scope = (

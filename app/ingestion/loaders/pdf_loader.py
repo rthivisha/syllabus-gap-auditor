@@ -4,7 +4,7 @@ import re
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple, Union
 
 import fitz  # PyMuPDF
 
@@ -122,18 +122,12 @@ def _build_toc_page_map(doc: fitz.Document) -> Dict[int, str]:
     return page_map
 
 
-def load_pdf_sections(
-    pdf_path: Path,
+def _extract_pymupdf_raw(
+    pdf_path: Union[str, Path],
     max_ocr_pages: int = 25,
     max_vision_pages: int = 12,
-) -> Dict[str, Any]:
-    """
-    4-Tier Deterministic + Selective Vision PDF Extraction:
-    1. Fast PyMuPDF native text + recurring boilerplate stripping.
-    2. Deterministic Markdown table extraction via page.find_tables().
-    3. Parallel Tesseract OCR strictly on image-only / low-text pages (<180 chars).
-    4. Selective Gemini Vision diagram enrichment on figure/chart/flowchart pages.
-    """
+) -> Tuple[List[Dict[str, Any]], Dict[int, str], int, int, int]:
+    """Extracts page records, TOC map, page count, OCR count, and vision count via PyMuPDF."""
     from app.ingestion.vision_enricher import enrich_diagram_pages, resolve_gemini_vision_key
 
     doc = fitz.open(str(pdf_path))
@@ -226,13 +220,96 @@ def load_pdf_sections(
                     rec["ocr_applied"] = True
 
     vision_enriched_pages = enrich_diagram_pages(vision_candidates)
+    return page_records, toc_page_map, page_count, len(ocr_candidates), vision_enriched_pages
+
+
+def extract_pdf_pages_pymupdf(
+    pdf_path: Union[str, Path],
+    max_ocr_pages: int = 25,
+    max_vision_pages: int = 12,
+) -> List[Dict[str, Any]]:
+    """Extracts page-level dicts via PyMuPDF + selective OCR/vision."""
+    page_records, _, _, _, _ = _extract_pymupdf_raw(
+        pdf_path,
+        max_ocr_pages=max_ocr_pages,
+        max_vision_pages=max_vision_pages,
+    )
+    return page_records
+
+
+def extract_pdf_pages_auto(pdf_path: Union[str, Path]) -> List[Dict[str, Any]]:
+    """
+    Automatically uses Docling when available & enabled (USE_DOCLING != 'false').
+    Falls back cleanly to PyMuPDF extraction if Docling is not installed or fails.
+    """
+    use_docling = os.getenv("USE_DOCLING", "true").strip().lower() not in ("0", "false", "no")
+    if use_docling:
+        try:
+            from app.ingestion.loaders.docling_loader import parse_pdf_with_docling
+
+            pages = parse_pdf_with_docling(pdf_path)
+            if pages:
+                print(f"[INGEST] Parsed {Path(pdf_path).name} via Docling ({len(pages)} pages).")
+                return pages
+        except ImportError:
+            print("[INGEST] Docling not installed; falling back to PyMuPDF.")
+        except Exception as exc:
+            print(f"[INGEST WARN] Docling failed ({exc}); falling back to PyMuPDF.")
+
+    return extract_pdf_pages_pymupdf(pdf_path)
+
+
+def load_pdf_sections(
+    pdf_path: Union[str, Path],
+    max_ocr_pages: int = 25,
+    max_vision_pages: int = 12,
+) -> Dict[str, Any]:
+    """
+    Automatically parses via Docling when enabled & installed (USE_DOCLING != 'false'),
+    or falls back to the 4-tier PyMuPDF + table + Tesseract OCR + Vision extractor.
+    """
+    use_docling = os.getenv("USE_DOCLING", "true").strip().lower() not in ("0", "false", "no")
+    if use_docling:
+        try:
+            from app.ingestion.loaders.docling_loader import parse_pdf_with_docling
+
+            docling_pages = parse_pdf_with_docling(pdf_path)
+            if docling_pages:
+                doc = fitz.open(str(pdf_path))
+                page_count = len(doc)
+                toc_page_map = _build_toc_page_map(doc)
+                doc.close()
+                filtered_pages = [
+                    p for p in docling_pages if not _is_toc_or_front_matter(str(p.get("text") or ""))
+                ]
+                sections = build_sections_from_page_records(
+                    filtered_pages or docling_pages,
+                    toc_page_map=toc_page_map,
+                )
+                print(f"[INGEST] Parsed {Path(pdf_path).name} via Docling ({len(docling_pages)} pages).")
+                return {
+                    "page_count": page_count,
+                    "ocr_pages_processed": len(filtered_pages),
+                    "vision_pages_enriched": 0,
+                    "sections": sections,
+                }
+        except ImportError:
+            print("[INGEST] Docling not installed; falling back to PyMuPDF.")
+        except Exception as exc:
+            print(f"[INGEST WARN] Docling failed ({exc}); falling back to PyMuPDF.")
+
+    page_records, toc_page_map, page_count, ocr_count, vision_enriched_pages = _extract_pymupdf_raw(
+        pdf_path,
+        max_ocr_pages=max_ocr_pages,
+        max_vision_pages=max_vision_pages,
+    )
 
     # Group pages into structured sections for build_hierarchical_chunks()
     sections = build_sections_from_page_records(page_records, toc_page_map=toc_page_map)
 
     return {
         "page_count": page_count,
-        "ocr_pages_processed": len(ocr_candidates),
+        "ocr_pages_processed": ocr_count,
         "vision_pages_enriched": vision_enriched_pages,
         "sections": sections,
     }

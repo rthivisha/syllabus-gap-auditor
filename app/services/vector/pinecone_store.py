@@ -194,8 +194,111 @@ def fetch_scoped_chunks_with_vectors(
     return chunks
 
 
+def query_doc_chunks(
+    doc_id: str,
+    query: str,
+    top_k: int = 6,
+    rerank_top_n: int = 3,
+    sections_list: Optional[List[Any]] = None,
+) -> List[Dict[str, Any]]:
+    """
+    Asymmetric Pinecone query + section-scoped priority + FlashRank reranking
+    with sibling-parent deduplication. Preserves BGE cosine `score` (for 0.35 gating)
+    alongside `rerank_score`.
+    """
+    if not doc_id or not (query or "").strip():
+        return []
+
+    from app.services.vector.reranker import rerank_chunks
+
+    raw_vec = embed_texts([query.strip()], is_query=True, batch_size=1)[0]
+    q_vec = raw_vec.tolist() if hasattr(raw_vec, "tolist") else list(raw_vec)
+    index = get_pinecone_index()
+
+    q_lower = query.lower()
+    matched_section = None
+    for s in (sections_list or []):
+        s_title = (s.get("section_title", "") if isinstance(s, dict) else str(s)).strip()
+        if len(s_title) >= 4 and s_title.lower() in q_lower:
+            if matched_section is None or len(s_title) > len(matched_section):
+                matched_section = s_title
+
+    raw_matches = []
+    if matched_section:
+        sec_res = index.query(
+            vector=q_vec,
+            filter={"doc_id": {"$eq": doc_id}, "section_title": {"$eq": matched_section}},
+            top_k=max(top_k, 6),
+            include_metadata=True,
+            include_values=False,
+        )
+        sec_matches = sec_res.get("matches", []) if isinstance(sec_res, dict) else getattr(sec_res, "matches", [])
+        raw_matches.extend(sec_matches)
+
+    res = index.query(
+        vector=q_vec,
+        filter={"doc_id": {"$eq": doc_id}},
+        top_k=max(top_k, 8),
+        include_metadata=True,
+        include_values=False,
+    )
+    gen_matches = res.get("matches", []) if isinstance(res, dict) else getattr(res, "matches", [])
+    raw_matches.extend(gen_matches)
+
+    candidates: List[Dict[str, Any]] = []
+    seen_keys = set()
+    for m in raw_matches:
+        meta = (m.get("metadata") if isinstance(m, dict) else getattr(m, "metadata", {})) or {}
+        sec_title = str(meta.get("section_title") or "").strip()
+        child_txt = str(meta.get("text") or meta.get("child_text") or "").strip()
+        parent_txt = str(meta.get("parent_text") or child_txt).strip()
+        if not parent_txt:
+            continue
+        if "table of contents" in sec_title.lower() or parent_txt.count("....") >= 3:
+            continue
+
+        p_num = int(meta.get("page_number") or 1)
+        dedup_key = (p_num, sec_title, parent_txt[:120])
+        if dedup_key in seen_keys:
+            continue
+        seen_keys.add(dedup_key)
+
+        dense_score = float(m.get("score") if isinstance(m, dict) else getattr(m, "score", 0.0) or 0.0)
+        candidates.append(
+            {
+                "chunk_id": str(m.get("id") if isinstance(m, dict) else getattr(m, "id", "") or ""),
+                "page_number": p_num,
+                "section_title": sec_title or f"Page {p_num}",
+                "modality": str(meta.get("modality") or "text"),
+                "text": child_txt or parent_txt,
+                "parent_text": parent_txt,
+                "score": round(dense_score, 4),
+                "dense_score": round(dense_score, 4),
+            }
+        )
+
+    if not candidates:
+        return []
+
+    try:
+        reranked = rerank_chunks(query.strip(), candidates, top_k=len(candidates)) or candidates
+    except Exception:
+        reranked = candidates
+
+    seen_parents: set[str] = set()
+    unique: List[Dict[str, Any]] = []
+    for item in reranked:
+        sig = (item.get("parent_text") or item.get("text") or "")[:160].strip()
+        if sig and sig not in seen_parents:
+            seen_parents.add(sig)
+            unique.append(item)
+
+    return unique[:rerank_top_n]
+
+
 __all__ = [
     "fetch_scoped_chunks_with_vectors",
     "get_pinecone_index",
+    "query_doc_chunks",
     "upsert_document_chunks",
 ]

@@ -115,3 +115,4 @@ class AuditGraphState(TypedDict, total=False):
     run_id: str
     latency_ms: int
     step_timings: Dict[str, Any]
+    trace: Dict[str, Any]

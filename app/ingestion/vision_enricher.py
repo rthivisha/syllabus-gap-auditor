@@ -39,9 +39,11 @@ def describe_diagram_image(
     mime_type: str = "image/jpeg",
     page_number: int = 1,
     models: tuple[str, ...] = ("gemini-2.5-flash", "gemini-2.5-flash-lite"),
+    raise_transient: bool = False,
 ) -> Optional[Dict[str, Any]]:
     from google.genai import types
 
+    last_transient_err: Optional[Exception] = None
     for model_name in models:
         try:
             resp = client.models.generate_content(
@@ -61,8 +63,13 @@ def describe_diagram_image(
             data["page_number"] = page_number
             return data
         except Exception as exc:
-            print(f"[VISION ENRICHER WARN] {model_name} p.{page_number} failed: {exc}")
+            err_str = str(exc)
+            print(f"[VISION ENRICHER WARN] {model_name} p.{page_number} failed: {err_str}")
+            if any(code in err_str for code in ("429", "503", "RESOURCE_EXHAUSTED", "UNAVAILABLE")):
+                last_transient_err = exc
             continue
+    if raise_transient and last_transient_err is not None:
+        raise last_transient_err
     return None
 
 
@@ -126,6 +133,42 @@ def enrich_diagram_pages(
     return enriched
 
 
+def format_diagram_chunk_text(desc: Dict[str, Any], page_num: int) -> str:
+    """Formats a vision diagram JSON record into a compact Pinecone chunk string."""
+    return (
+        f"[Diagram | {desc.get('kind', 'figure')} | Page {page_num}] "
+        f"{desc.get('title', '')}: {desc.get('description', '')}\n"
+        f"Labels & Flows: {desc.get('transcription', '')}"
+    ).strip()
+
+
+def build_diagram_vector_record(
+    doc_id: str,
+    doc_name: str,
+    page_num: int,
+    desc: Dict[str, Any],
+    embedding: List[float],
+) -> Dict[str, Any]:
+    """Builds a normalized Pinecone record for a diagram_vision vector."""
+    chunk_text = format_diagram_chunk_text(desc, page_num)
+    return {
+        "id": f"{doc_id}_diag_p{page_num}",
+        "values": embedding,
+        "metadata": {
+            "doc_id": doc_id,
+            "doc_name": doc_name,
+            "filename": doc_name,
+            "page_number": page_num,
+            "section_title": str(desc.get("title") or f"Diagram (Page {page_num})")[:120],
+            "text": chunk_text[:2800],
+            "parent_text": chunk_text[:2800],
+            "modality": "diagram_vision",
+            "figure_kind": str(desc.get("kind") or "diagram"),
+            "ocr_applied": True,
+        },
+    }
+
+
 def index_diagram_pages(
     doc_id: str,
     doc_name: str,
@@ -142,7 +185,7 @@ def index_diagram_pages(
 
     client = genai.Client(api_key=api_key)
     index = get_pinecone_index()
-    candidate_records: List[Dict[str, Any]] = []
+    decoded_items: List[Tuple[int, Dict[str, Any], str]] = []
 
     for item in diagram_pages:
         page_num = int(item.get("page_number", 1))
@@ -152,44 +195,15 @@ def index_diagram_pages(
         desc = describe_diagram_image(client, base64.b64decode(b64), page_number=page_num)
         if not desc:
             continue
+        decoded_items.append((page_num, desc, format_diagram_chunk_text(desc, page_num)))
 
-        chunk_text = (
-            f"[Diagram | {desc.get('kind', 'figure')} | Page {page_num}] "
-            f"{desc.get('title', '')}: {desc.get('description', '')}\n"
-            f"Labels & Flows: {desc.get('transcription', '')}"
-        ).strip()
-        candidate_records.append(
-            {
-                "id": f"{doc_id}_diag_p{page_num}",
-                "text": chunk_text,
-                "page_number": page_num,
-                "section_title": str(desc.get("title") or f"Diagram (Page {page_num})")[:120],
-                "figure_kind": str(desc.get("kind") or "diagram"),
-            }
-        )
-
-    if not candidate_records:
+    if not decoded_items:
         return 0
 
-    embeddings = embed_texts([r["text"] for r in candidate_records], is_query=False, batch_size=32)
+    embeddings = embed_texts([t for _, _, t in decoded_items], is_query=False, batch_size=32)
     vectors_to_upsert = [
-        {
-            "id": r["id"],
-            "values": emb,
-            "metadata": {
-                "doc_id": doc_id,
-                "doc_name": doc_name,
-                "filename": doc_name,
-                "page_number": r["page_number"],
-                "section_title": r["section_title"],
-                "text": r["text"][:2800],
-                "parent_text": r["text"][:2800],
-                "modality": "diagram_vision",
-                "figure_kind": r["figure_kind"],
-                "ocr_applied": True,
-            },
-        }
-        for r, emb in zip(candidate_records, embeddings)
+        build_diagram_vector_record(doc_id, doc_name, page_num, desc, emb)
+        for (page_num, desc, _), emb in zip(decoded_items, embeddings)
     ]
 
     if vectors_to_upsert:

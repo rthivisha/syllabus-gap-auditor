@@ -1527,20 +1527,25 @@ def _process_chat_turn(req: ChatTurnRequest) -> Dict[str, Any]:
     )
     guide_timings = guide_state.get("step_timings", {}) or {}
     guide_eval = guide_timings.get("eval_metrics", {}) or {}
+    guide_trace = guide_state.get("trace", {}) or {}
+    merged_trace = {
+        "step_timings": guide_timings,
+        "grounded": guide_trace.get("grounded", guide_eval.get("grounded")),
+        "source_mode": guide_trace.get("source_mode", guide_eval.get("source_mode", "")),
+        "top_score": guide_trace.get("top_score", guide_eval.get("top_score", 0.0)),
+        "context_precision_at_3": guide_trace.get("context_precision_at_3", guide_eval.get("context_precision_at_3", 0.0)),
+        "reciprocal_rank": guide_trace.get("reciprocal_rank", guide_eval.get("reciprocal_rank", 0.0)),
+        "grounding_rate": guide_trace.get("grounding_rate", guide_eval.get("grounding_rate", 0.0)),
+        "verified_count": guide_trace.get("verified_count", guide_eval.get("verified_count", 0)),
+        "total_segments": guide_trace.get("total_segments", guide_eval.get("total_segments", 0)),
+        "retrieval_rows": guide_trace.get("retrieval_rows", guide_eval.get("retrieval_rows", [])),
+    }
     return {
         "type": "pdf_qa" if guide_state.get("route_taken") == "pdf_qa" else "chat",
         "message_id": msg_id,
         "reply": reply_text,
         "citations": citations,
-        "trace": {
-            "step_timings": guide_timings,
-            "context_precision_at_3": guide_eval.get("context_precision_at_3", 0.0),
-            "reciprocal_rank": guide_eval.get("reciprocal_rank", 0.0),
-            "grounding_rate": guide_eval.get("grounding_rate", 0.0),
-            "verified_count": guide_eval.get("verified_count", 0),
-            "total_segments": guide_eval.get("total_segments", 0),
-            "retrieval_rows": guide_eval.get("retrieval_rows", []),
-        },
+        "trace": merged_trace,
         "awaiting_scope": False,
         "_llm_used": bool(guide_state.get("llm_used", True)),
         "_route_taken": guide_state.get("route_taken", "project_guide"),
