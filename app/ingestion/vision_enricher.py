@@ -33,6 +33,23 @@ def resolve_gemini_vision_key(user_gemini_key: Optional[str] = None) -> str:
         return (user_gemini_key or os.getenv("GEMINI_API_KEY") or "").strip()
 
 
+_TRANSIENT_TOKENS = (
+    "11001",
+    "getaddrinfo",
+    "disconnected",
+    "429",
+    "503",
+    "resource_exhausted",
+    "unavailable",
+    "timeout",
+)
+
+
+def is_transient_vision_error(exc: Exception) -> bool:
+    err_low = str(exc).lower()
+    return any(tok in err_low for tok in _TRANSIENT_TOKENS)
+
+
 def describe_diagram_image(
     client: Any,
     image_bytes: bytes,
@@ -65,7 +82,7 @@ def describe_diagram_image(
         except Exception as exc:
             err_str = str(exc)
             print(f"[VISION ENRICHER WARN] {model_name} p.{page_number} failed: {err_str}")
-            if any(code in err_str for code in ("429", "503", "RESOURCE_EXHAUSTED", "UNAVAILABLE")):
+            if is_transient_vision_error(exc):
                 last_transient_err = exc
             continue
     if raise_transient and last_transient_err is not None:

@@ -43,13 +43,17 @@ def _reset_to_initial_landing() -> None:
 
 
 def _render_source_mode_badge(source_mode: str, top_score: float = 0.0) -> None:
-    """Shows whether a Q&A reply came strictly from the PDF or fell back to general LLM knowledge."""
+    """Shows whether a Q&A reply came from strong PDF matches, partial matches, or LLM fallback."""
     doc_label = st.session_state.get("selected_doc_name") or "Active PDF"
     if source_mode == "pdf_rag":
         st.success(f"📄 Grounded in **{doc_label}** (top score: `{top_score:.2f}`)")
+    elif source_mode == "pdf_rag_partial":
+        st.info(
+            f"📄 Answered using best-matching passages from **{doc_label}** (top score: `{top_score:.2f}`)."
+        )
     elif source_mode == "llm_fallback":
         st.warning(
-            f"⚠️ Not found in **{doc_label}** — generated from general LLM knowledge (top score: `{top_score:.2f}`)"
+            f"⚠️ No matching chunks found in **{doc_label}** — generated from general LLM knowledge."
         )
 
 
