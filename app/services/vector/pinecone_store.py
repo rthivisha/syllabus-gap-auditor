@@ -72,6 +72,11 @@ def upsert_document_chunks(
                     "parent_text": str(chunk.get("parent_text") or text)[:2800],
                     "has_tables": bool(chunk.get("has_tables", False)),
                     "ocr_applied": bool(chunk.get("ocr_applied", False)),
+                    "modality": (
+                        "diagram_vision"
+                        if ("[OCR_DIAGRAM_TEXT]" in text or "[Diagram " in text)
+                        else str(chunk.get("modality") or "text")
+                    ),
                 },
             }
             rec_bytes = len(json.dumps(record).encode("utf-8"))
@@ -296,9 +301,68 @@ def query_doc_chunks(
     return unique[:rerank_top_n]
 
 
+def list_indexed_documents(max_scan: int = 1000) -> List[Dict[str, Any]]:
+    """Discovers existing documents stored in Pinecone so Streamlit Cloud remembers them after a reboot."""
+    idx = get_pinecone_index()
+    stats = idx.describe_index_stats()
+    dim = int((stats.get("dimension") if isinstance(stats, dict) else getattr(stats, "dimension", 768)) or 768)
+
+    probe = [0.0] * dim
+    probe[0] = 1.0
+    res = idx.query(
+        vector=probe,
+        top_k=min(max(1, max_scan), 1000),
+        include_metadata=True,
+        include_values=False,
+    )
+    matches = res.get("matches", []) if isinstance(res, dict) else getattr(res, "matches", [])
+
+    seen: Dict[str, Dict[str, Any]] = {}
+    for m in matches or []:
+        meta = (m.get("metadata") if isinstance(m, dict) else getattr(m, "metadata", {})) or {}
+        d_id = meta.get("doc_id")
+        if not d_id:
+            continue
+        pno = int(meta.get("page_number") or 0)
+        entry = seen.setdefault(
+            str(d_id),
+            {
+                "doc_id": str(d_id),
+                "filename": str(meta.get("filename") or meta.get("doc_name") or d_id),
+                "page_count": pno,
+                "chunk_count": 0,
+            },
+        )
+        entry["chunk_count"] += 1
+        if pno > entry["page_count"]:
+            entry["page_count"] = pno
+
+    # Enrich with exact page_count / chunk_count / suggested_questions from Neon if present
+    try:
+        from app.services.db.repository import list_documents
+
+        db_by_id = {str(d.get("doc_id")): d for d in (list_documents() or []) if d.get("doc_id")}
+        for d_id, entry in seen.items():
+            db_doc = db_by_id.get(d_id)
+            if db_doc:
+                if db_doc.get("filename") or db_doc.get("doc_name"):
+                    entry["filename"] = db_doc.get("filename") or db_doc.get("doc_name")
+                if db_doc.get("page_count"):
+                    entry["page_count"] = db_doc["page_count"]
+                if db_doc.get("chunk_count"):
+                    entry["chunk_count"] = db_doc["chunk_count"]
+                if db_doc.get("suggested_questions"):
+                    entry["suggested_questions"] = db_doc["suggested_questions"]
+    except Exception:
+        pass
+
+    return sorted(seen.values(), key=lambda x: (x["filename"].lower(), x["doc_id"]))
+
+
 __all__ = [
     "fetch_scoped_chunks_with_vectors",
     "get_pinecone_index",
+    "list_indexed_documents",
     "query_doc_chunks",
     "upsert_document_chunks",
 ]

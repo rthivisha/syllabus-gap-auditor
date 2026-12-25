@@ -40,6 +40,7 @@ def _reset_to_initial_landing() -> None:
     st.session_state.awaiting_scope = False
     st.session_state.show_sidebar_uploader = False
     st.session_state["last_ingested_sig"] = None
+    st.session_state.pop("pinecone_doc_selector", None)
 
 
 def _render_source_mode_badge(source_mode: str, top_score: float = 0.0) -> None:
@@ -110,6 +111,7 @@ def _activate_ingested_doc(
     st.session_state.paired_sample_video = paired_video
     st.session_state.suggested_questions = info.get("suggested_questions", [])
     st.session_state.show_sidebar_uploader = False
+    st.session_state.pop("pinecone_doc_selector", None)
     st.session_state.messages = [
         {
             "role": "assistant",
@@ -332,6 +334,51 @@ with st.sidebar:
         )
     else:
         st.info("No document active.\n\nUpload a PDF or select the sample book to begin.")
+
+    @st.cache_data(ttl=60, show_spinner=False)
+    def _get_pinecone_docs():
+        from app.services.vector.pinecone_store import list_indexed_documents
+
+        try:
+            return list_indexed_documents()
+        except Exception:
+            return []
+
+    existing_docs = _get_pinecone_docs()
+    if existing_docs:
+        options_by_label = {}
+        for d in existing_docs:
+            fname = d.get("filename") or d["doc_id"]
+            label = fname if fname not in options_by_label else f"{fname} ({d['doc_id'][:10]})"
+            options_by_label[label] = d
+
+        labels = ["-- Choose a document --"] + list(options_by_label.keys())
+        current_id = st.session_state.get("selected_doc_id")
+        default_idx = 0
+        for idx_lbl, lbl in enumerate(labels[1:], start=1):
+            if options_by_label[lbl]["doc_id"] == current_id:
+                default_idx = idx_lbl
+                break
+
+        chosen_label = st.selectbox(
+            "Select Existing Pinecone Document",
+            options=labels,
+            index=default_idx,
+            key="pinecone_doc_selector",
+        )
+        if chosen_label != "-- Choose a document --":
+            chosen_doc = options_by_label[chosen_label]
+            if chosen_doc["doc_id"] != current_id:
+                _activate_ingested_doc(
+                    {
+                        "doc_id": chosen_doc["doc_id"],
+                        "filename": chosen_doc.get("filename") or chosen_label,
+                        "page_count": chosen_doc.get("page_count") or "?",
+                        "chunk_count": chosen_doc.get("chunk_count") or "?",
+                        "suggested_questions": chosen_doc.get("suggested_questions") or [],
+                    }
+                )
+            st.success(f"Active: **{chosen_doc.get('filename') or chosen_label}**")
 
     st.markdown("")
 

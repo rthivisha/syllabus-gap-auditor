@@ -160,6 +160,7 @@ def process_and_index_pdf(
     file_bytes: bytes,
     filename: str,
     uploaded_by: str = "local_cli",
+    force: bool = False,
 ) -> Dict[str, Any]:
     """Runs the full v4 PDF extraction, chunking, Pinecone indexing, and Neon registration pipeline."""
     if not filename.lower().endswith(".pdf") or not file_bytes:
@@ -169,27 +170,37 @@ def process_and_index_pdf(
     clean_name = Path(filename.replace("\\", "/")).name
     doc_id = build_safe_doc_id(clean_name, file_bytes, version="v4")
 
-    existing_doc = get_document(doc_id)
-    if existing_doc and existing_doc.get("status") == "ready" and existing_doc.get("chunk_count", 0) > 0:
-        return {
-            "status": "ready",
-            "doc_id": doc_id,
-            "filename": clean_name,
-            "doc_name": clean_name,
-            "page_count": existing_doc.get("page_count", 0),
-            "chunk_count": existing_doc.get("chunk_count", 0),
-            "sections": existing_doc.get("sections", [])[:12],
-            "suggested_questions": existing_doc.get("suggested_questions", []),
-            "elapsed_sec": round(time.perf_counter() - t0, 2),
-            "from_cache": True,
-        }
+    if not force:
+        existing_doc = get_document(doc_id)
+        if existing_doc and existing_doc.get("status") == "ready" and existing_doc.get("chunk_count", 0) > 0:
+            return {
+                "status": "ready",
+                "doc_id": doc_id,
+                "filename": clean_name,
+                "doc_name": clean_name,
+                "page_count": existing_doc.get("page_count", 0),
+                "chunk_count": existing_doc.get("chunk_count", 0),
+                "sections": existing_doc.get("sections", [])[:12],
+                "suggested_questions": existing_doc.get("suggested_questions", []),
+                "elapsed_sec": round(time.perf_counter() - t0, 2),
+                "from_cache": True,
+            }
 
     data_dir = get_settings().DATA_DIR
     data_dir.mkdir(parents=True, exist_ok=True)
     dest = data_dir / clean_name
-    dest.write_bytes(file_bytes)
+    if not (dest.exists() and dest.stat().st_size == len(file_bytes)):
+        dest.write_bytes(file_bytes)
 
     parsed_pdf = load_pdf_sections(dest)
+    if force:
+        try:
+            from app.services.vector.pinecone_store import get_pinecone_index
+
+            get_pinecone_index().delete(filter={"doc_id": {"$eq": doc_id}})
+        except Exception as exc:
+            print(f"[INGEST WARN] Could not purge old vectors for {doc_id}: {exc}")
+
     return _index_v4_sections(
         doc_id=doc_id,
         clean_name=clean_name,

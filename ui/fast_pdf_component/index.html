@@ -76,8 +76,9 @@
           const page = await pdf.getPage(p);
           const tc = await page.getTextContent();
           const txt = tc.items
-            .map((i) => i.str + (i.hasEOL ? "\n" : " "))
+            .map((i) => i.str + (i.hasEOL ? "\n" : ""))
             .join("")
+            .replace(/[ \t]{2,}/g, " ")
             .replace(/ +\n/g, "\n")
             .trim();
           if (txt) pages.push({ page_number: p, text: txt });

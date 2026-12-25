@@ -45,7 +45,22 @@ _TRANSIENT_TOKENS = (
 )
 
 
+class DailyQuotaExhaustedError(RuntimeError):
+    """Raised when all configured Gemini models have exhausted their daily (RPD) quota."""
+
+
+_EXHAUSTED_DAILY_MODELS: set[str] = set()
+
+
+def is_daily_quota_error(exc: Exception) -> bool:
+    """Returns True when Gemini 429 is a daily (RPD) limit rather than per-minute (RPM)."""
+    err_low = str(exc).lower()
+    return "perday" in err_low or "requestsperday" in err_low
+
+
 def is_transient_vision_error(exc: Exception) -> bool:
+    if is_daily_quota_error(exc):
+        return False
     err_low = str(exc).lower()
     return any(tok in err_low for tok in _TRANSIENT_TOKENS)
 
@@ -55,13 +70,19 @@ def describe_diagram_image(
     image_bytes: bytes,
     mime_type: str = "image/jpeg",
     page_number: int = 1,
-    models: tuple[str, ...] = ("gemini-2.5-flash", "gemini-2.5-flash-lite"),
+    models: tuple[str, ...] = ("gemini-3.8-flash", "gemini-3.5-flash-lite", "gemini-2.5-flash"),
     raise_transient: bool = False,
 ) -> Optional[Dict[str, Any]]:
     from google.genai import types
 
+    active_models = [m for m in models if m not in _EXHAUSTED_DAILY_MODELS]
+    if not active_models:
+        if raise_transient:
+            raise DailyQuotaExhaustedError("All Gemini vision models exhausted daily quota.")
+        return None
+
     last_transient_err: Optional[Exception] = None
-    for model_name in models:
+    for model_name in active_models:
         try:
             resp = client.models.generate_content(
                 model=model_name,
@@ -75,19 +96,103 @@ def describe_diagram_image(
                 ),
             )
             data = json.loads((resp.text or "").strip())
-            if data.get("kind") == "decorative":
+            if isinstance(data, list):
+                data = next((x for x in data if isinstance(x, dict)), None) or {}
+            if not isinstance(data, dict) or data.get("kind") == "decorative":
                 return None
             data["page_number"] = page_number
             return data
         except Exception as exc:
             err_str = str(exc)
             print(f"[VISION ENRICHER WARN] {model_name} p.{page_number} failed: {err_str}")
-            if is_transient_vision_error(exc):
+            if is_daily_quota_error(exc):
+                _EXHAUSTED_DAILY_MODELS.add(model_name)
+            elif is_transient_vision_error(exc):
                 last_transient_err = exc
             continue
-    if raise_transient and last_transient_err is not None:
-        raise last_transient_err
+    if raise_transient:
+        if all(m in _EXHAUSTED_DAILY_MODELS for m in models):
+            raise DailyQuotaExhaustedError("All Gemini vision models exhausted daily quota.")
+        if last_transient_err is not None:
+            raise last_transient_err
     return None
+
+
+def describe_diagrams_batch(
+    client: Any,
+    items: List[Dict[str, Any]],
+    models: tuple[str, ...] = ("gemini-3.8-flash", "gemini-3.5-flash-lite", "gemini-2.5-flash"),
+    raise_transient: bool = False,
+) -> List[Optional[Dict[str, Any]]]:
+    """
+    Batches 1-4 cropped diagrams into a single generate_content request to reduce RPM usage.
+    Each item in `items` has {"page_number": int, "image_bytes": bytes}.
+    Returns a list aligned 1-to-1 with `items` (decorative entries become None).
+    """
+    if not items:
+        return []
+    active_models = [m for m in models if m not in _EXHAUSTED_DAILY_MODELS]
+    if not active_models:
+        if raise_transient:
+            raise DailyQuotaExhaustedError("All Gemini vision models exhausted daily quota.")
+        return [None] * len(items)
+
+    from google.genai import types
+
+    prompt = (
+        f"You will receive {len(items)} technical diagrams from a textbook.\n"
+        f"Return ONLY a JSON array with exactly {len(items)} objects in the same order, each with keys:\n"
+        '{"kind": "architecture_diagram | flowchart | chart | table_image | decorative", '
+        '"title": "short figure/diagram title if visible", '
+        '"description": "1-2 sentence technical summary of what the visual explains", '
+        '"transcription": "all node labels, arrows/data flows, equations, axes, legends, and values"}\n'
+        'If an image is purely decorative, a logo, or a blank border, set kind to "decorative".'
+    )
+    parts = [types.Part.from_text(text=prompt)]
+    for item in items:
+        parts.append(types.Part.from_bytes(data=item["image_bytes"], mime_type="image/jpeg"))
+
+    pages_label = ",".join(str(it["page_number"]) for it in items)
+    last_transient_err: Optional[Exception] = None
+    for model_name in active_models:
+        try:
+            resp = client.models.generate_content(
+                model=model_name,
+                contents=parts,
+                config=types.GenerateContentConfig(
+                    response_mime_type="application/json",
+                    temperature=0.0,
+                ),
+            )
+            parsed = json.loads((resp.text or "").strip())
+            if isinstance(parsed, dict):
+                parsed = [parsed]
+            if not isinstance(parsed, list):
+                raise ValueError(f"Expected JSON array, got {type(parsed).__name__}")
+
+            out: List[Optional[Dict[str, Any]]] = []
+            for idx, item in enumerate(items):
+                entry = parsed[idx] if idx < len(parsed) else None
+                if not isinstance(entry, dict) or entry.get("kind") == "decorative":
+                    out.append(None)
+                else:
+                    entry["page_number"] = item["page_number"]
+                    out.append(entry)
+            return out
+        except Exception as exc:
+            err_str = str(exc)
+            print(f"[VISION BATCH WARN] {model_name} pages=[{pages_label}] failed: {err_str}")
+            if is_daily_quota_error(exc):
+                _EXHAUSTED_DAILY_MODELS.add(model_name)
+            elif is_transient_vision_error(exc):
+                last_transient_err = exc
+            continue
+    if raise_transient:
+        if all(m in _EXHAUSTED_DAILY_MODELS for m in models):
+            raise DailyQuotaExhaustedError("All Gemini vision models exhausted daily quota.")
+        if last_transient_err is not None:
+            raise last_transient_err
+    return [None] * len(items)
 
 
 def format_diagram_note(data: Dict[str, Any]) -> str:
