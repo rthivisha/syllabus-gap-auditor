@@ -36,7 +36,17 @@ def upsert_document_chunks(
         str(c.get("text") or c.get("child_text") or c.get("parent_text") or "").strip()
         for c in chunks
     ]
-    valid_pairs = [(c, t) for c, t in zip(chunks, texts) if t]
+    # Drop ultra-short heading-only chunks (< 15 words) unless they contain tables/diagrams
+    valid_pairs = [
+        (c, t)
+        for c, t in zip(chunks, texts)
+        if t and (
+            len(t.split()) >= 15
+            or "[TABLE]" in t
+            or "[OCR_DIAGRAM_TEXT]" in t
+            or "[Diagram " in t
+        )
+    ]
     if not valid_pairs:
         return 0
 
@@ -214,7 +224,7 @@ def query_doc_chunks(
     if not doc_id or not (query or "").strip():
         return []
 
-    from app.services.vector.reranker import rerank_chunks
+    from app.services.vector.reranker import hybrid_rrf_rerank, rerank_chunks
 
     raw_vec = embed_texts([query.strip()], is_query=True, batch_size=1)[0]
     q_vec = raw_vec.tolist() if hasattr(raw_vec, "tolist") else list(raw_vec)
@@ -233,7 +243,7 @@ def query_doc_chunks(
         sec_res = index.query(
             vector=q_vec,
             filter={"doc_id": {"$eq": doc_id}, "section_title": {"$eq": matched_section}},
-            top_k=max(top_k, 6),
+            top_k=max(top_k, 10),
             include_metadata=True,
             include_values=False,
         )
@@ -243,7 +253,7 @@ def query_doc_chunks(
     res = index.query(
         vector=q_vec,
         filter={"doc_id": {"$eq": doc_id}},
-        top_k=max(top_k, 8),
+        top_k=max(top_k, 30),
         include_metadata=True,
         include_values=False,
     )
@@ -260,6 +270,12 @@ def query_doc_chunks(
         if not parent_txt:
             continue
         if "table of contents" in sec_title.lower() or parent_txt.count("....") >= 3:
+            continue
+        if (
+            len(child_txt.split()) < 15
+            and "[OCR_DIAGRAM_TEXT]" not in parent_txt
+            and "[TABLE]" not in parent_txt
+        ):
             continue
 
         p_num = int(meta.get("page_number") or 1)
@@ -285,10 +301,11 @@ def query_doc_chunks(
     if not candidates:
         return []
 
+    hybrid_candidates = hybrid_rrf_rerank(query.strip(), candidates, top_k=6) or candidates[:6]
     try:
-        reranked = rerank_chunks(query.strip(), candidates, top_k=len(candidates)) or candidates
+        reranked = rerank_chunks(query.strip(), hybrid_candidates, top_k=len(hybrid_candidates)) or hybrid_candidates
     except Exception:
-        reranked = candidates
+        reranked = hybrid_candidates
 
     seen_parents: set[str] = set()
     unique: List[Dict[str, Any]] = []

@@ -11,6 +11,7 @@ from app.gateway.client import get_fast_groq_llm
 from app.services.job_tracker import set_job_stage
 from app.services.retrieval.embedding import embed_texts
 from app.services.vector.pinecone_store import get_pinecone_index
+from app.services.vector.reranker import hybrid_rrf_rerank, rerank_chunks
 from app.services.vector.reranker import rerank_chunks
 
 
@@ -107,7 +108,7 @@ def _retrieve_pdf_evidence_for_segment(
     scoped_sections: Optional[List[str]] = None,
     doc_name: str = "",
 ) -> Optional[Dict[str, Any]]:
-    """Stage B: Forward asymmetric RAG (top_k=10 dense) + FlashRank cross-encoder reranking."""
+    """Stage B: Forward asymmetric RAG (top_k=30 dense) -> BM25+Dense RRF (top 6) -> FlashRank reranking."""
     query_text = f"{segment.topic_title} | {segment.video_claim_summary}"
     raw_vec = embed_texts([query_text], is_query=True)[0]
     q_vec = raw_vec.tolist() if hasattr(raw_vec, "tolist") else list(raw_vec)
@@ -131,7 +132,7 @@ def _retrieve_pdf_evidence_for_segment(
     res = index.query(
         vector=q_vec,
         filter=pinecone_filter,
-        top_k=10,
+        top_k=30,
         include_metadata=True,
         include_values=False,
     )
@@ -141,7 +142,7 @@ def _retrieve_pdf_evidence_for_segment(
         res = index.query(
             vector=q_vec,
             filter={"doc_id": {"$eq": doc_id}},
-            top_k=10,
+            top_k=30,
             include_metadata=True,
             include_values=False,
         )
@@ -151,7 +152,7 @@ def _retrieve_pdf_evidence_for_segment(
         res = index.query(
             vector=q_vec,
             filter={"filename": {"$eq": doc_name}},
-            top_k=10,
+            top_k=30,
             include_metadata=True,
             include_values=False,
         )
@@ -161,12 +162,22 @@ def _retrieve_pdf_evidence_for_segment(
     if not matches:
         return None
 
-    # Normalize candidates for FlashRank cross-encoder reranking
+    # Normalize candidates for Hybrid BM25+Dense RRF + FlashRank cross-encoder reranking
     candidates: List[Dict[str, Any]] = []
     for m in matches:
         chunk_id = str(m.get("id", "") if isinstance(m, dict) else getattr(m, "id", "") or "")
         dense_score = float(m.get("score", 0.0) if isinstance(m, dict) else getattr(m, "score", 0.0))
         meta = (m.get("metadata") if isinstance(m, dict) else getattr(m, "metadata", {})) or {}
+        child_txt = str(meta.get("text") or "").strip()
+        parent_txt = str(meta.get("parent_text") or child_txt).strip()
+        if not parent_txt:
+            continue
+        if (
+            len((child_txt or parent_txt).split()) < 15
+            and "[OCR_DIAGRAM_TEXT]" not in parent_txt
+            and "[TABLE]" not in parent_txt
+        ):
+            continue
         candidates.append(
             {
                 "chunk_id": chunk_id,
@@ -174,10 +185,14 @@ def _retrieve_pdf_evidence_for_segment(
                 "page_number": int(meta.get("page_number", 1) or 1),
                 "section_title": str(meta.get("section_title") or "Reference Section").strip(),
                 "modality": str(meta.get("modality") or ""),
-                "text": str(meta.get("parent_text") or meta.get("text") or "").strip(),
-                "quote": str(meta.get("text") or meta.get("parent_text") or "").strip()[:240],
+                "text": parent_txt,
+                "child_text": child_txt or parent_txt,
+                "quote": (child_txt or parent_txt)[:240],
             }
         )
+
+    if not candidates:
+        return None
 
     # Keep dense_score gate (0.35) to reject off-topic video segments before reranking
     best_dense = max((c["dense_score"] for c in candidates), default=0.0)
@@ -197,10 +212,11 @@ def _retrieve_pdf_evidence_for_segment(
         }
 
     t_rerank_start = time.perf_counter()
+    hybrid_top6 = hybrid_rrf_rerank(query_text, candidates, top_k=6) or candidates[:6]
     try:
-        reranked = rerank_chunks(query_text, candidates, top_k=len(candidates)) or candidates
+        reranked = rerank_chunks(query_text, hybrid_top6, top_k=len(hybrid_top6)) or hybrid_top6
     except Exception:
-        reranked = candidates
+        reranked = hybrid_top6
     rerank_sec = time.perf_counter() - t_rerank_start
 
     seen_parents: set[str] = set()

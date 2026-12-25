@@ -149,6 +149,8 @@ def build_hierarchical_chunks(
 
         for page_num, unit, p_tbl, p_ocr in sentence_stream:
             w = len(unit.split())
+            is_real_heading = bool(sec_title) and not re.match(r"^page\s+\d+$", sec_title.strip(), re.I)
+            prefix = f"[{sec_title} | Page {page_num}]\n" if is_real_heading else ""
             if cur_sents and (cur_words + w) > parent_max_words:
                 parent_counter += 1
                 parents.append(
@@ -156,7 +158,7 @@ def build_hierarchical_chunks(
                         "parent_id": f"{doc_id}-p{parent_counter:04d}",
                         "section_title": sec_title,
                         "page_number": start_page,
-                        "parent_text": f"[{sec_title} | Page {start_page}]\n{_join_units(cur_sents)}",
+                        "parent_text": f"{prefix}{_join_units(cur_sents)}".strip(),
                         "sentences": list(cur_sents),
                     }
                 )
@@ -169,12 +171,14 @@ def build_hierarchical_chunks(
 
         if cur_sents:
             parent_counter += 1
+            is_real_heading = bool(sec_title) and not re.match(r"^page\s+\d+$", sec_title.strip(), re.I)
+            prefix = f"[{sec_title} | Page {start_page}]\n" if is_real_heading else ""
             parents.append(
                 {
                     "parent_id": f"{doc_id}-p{parent_counter:04d}",
                     "section_title": sec_title,
                     "page_number": start_page,
-                    "parent_text": f"[{sec_title} | Page {start_page}]\n{_join_units(cur_sents)}",
+                    "parent_text": f"{prefix}{_join_units(cur_sents)}".strip(),
                     "sentences": list(cur_sents),
                 }
             )
@@ -200,7 +204,23 @@ def build_hierarchical_chunks(
 
                 c_idx += 1
                 body_str = _join_units(chunk_sents)
-                child_text = f"{sec_title}:\n{body_str}" if "[TABLE]" in body_str else f"{sec_title}: {body_str}"
+                has_tables = any(item[2] or "[TABLE]" in item[1] for item in chunk_sents)
+                ocr_applied = any(item[3] or "[OCR_DIAGRAM_TEXT]" in item[1] for item in chunk_sents)
+                if len(body_str.split()) < 15 and not (has_tables or ocr_applied):
+                    if j >= len(sents):
+                        break
+                    idx = max(idx + 1, j)
+                    continue
+
+                is_real_heading = (
+                    bool(sec_title)
+                    and sec_title.strip().lower() != "overview"
+                    and not re.match(r"^page\s+\d+$", sec_title.strip(), re.I)
+                )
+                if is_real_heading:
+                    child_text = f"{sec_title}:\n{body_str}" if "[TABLE]" in body_str else f"{sec_title}: {body_str}"
+                else:
+                    child_text = body_str
                 child_records.append(
                     {
                         "chunk_id": f"{p_obj['parent_id']}-c{c_idx:02d}",
@@ -209,8 +229,8 @@ def build_hierarchical_chunks(
                         "page_number": chunk_sents[0][0],
                         "child_text": child_text,
                         "parent_text": p_obj["parent_text"],
-                        "has_tables": any(item[2] or "[TABLE]" in item[1] for item in chunk_sents),
-                        "ocr_applied": any(item[3] or "[OCR_DIAGRAM_TEXT]" in item[1] for item in chunk_sents),
+                        "has_tables": has_tables,
+                        "ocr_applied": ocr_applied,
                     }
                 )
 
