@@ -12,7 +12,6 @@ from app.services.job_tracker import set_job_stage
 from app.services.retrieval.embedding import embed_texts
 from app.services.vector.pinecone_store import get_pinecone_index
 from app.services.vector.reranker import hybrid_rrf_rerank, rerank_chunks
-from app.services.vector.reranker import rerank_chunks
 
 
 class VideoTopicSegment(BaseModel):
@@ -109,7 +108,7 @@ def _retrieve_pdf_evidence_for_segment(
     doc_name: str = "",
 ) -> Optional[Dict[str, Any]]:
     """Stage B: Forward asymmetric RAG (top_k=30 dense) -> BM25+Dense RRF (top 6) -> FlashRank reranking."""
-    query_text = f"{segment.topic_title} | {segment.video_claim_summary}"
+    query_text = segment.topic_title.strip()
     raw_vec = embed_texts([query_text], is_query=True)[0]
     q_vec = raw_vec.tolist() if hasattr(raw_vec, "tolist") else list(raw_vec)
 
@@ -303,7 +302,7 @@ def _synthesize_grounded_comparison(
         return SegmentComparison.model_validate(_extract_json_payload(raw))
     except Exception:
         return SegmentComparison(
-            verification_status="verified_match" if evidence["score"] >= 0.46 else "external_to_pdf",
+            verification_status="verified_match" if evidence["score"] >= 0.38 else "external_to_pdf",
             grounded_alignment=f"Discussed in `{evidence['section_title']}` (Page {evidence['page_number']}) of `{doc_name}`.",
             pdf_deep_dive_details=evidence["quote"],
         )
